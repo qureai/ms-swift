@@ -56,9 +56,22 @@ class MultimodalOptimizerCallback(OptimizerCallback):
         vit_lr = args.vit_lr if args.vit_lr is not None else args.learning_rate
         aligner_lr = args.aligner_lr if args.aligner_lr is not None else args.learning_rate
         logger.info(f'vit_lr: {vit_lr}, aligner_lr: {aligner_lr}, llm_lr: {args.learning_rate}')
-        for lr, parameters in zip([vit_lr, aligner_lr, args.learning_rate],
-                                  [vit_parameters, aligner_parameters, llm_parameters]):
-            for use_wd, wd in zip([False, True], [0., args.weight_decay]):
+        # 25-Nov: --vision_3d_crossattn_lr / _weight_decay -> the slow cross-attention blocks get their own group
+        # (pulled out of whichever group they were in). Off (None) = exactly the previous grouping.
+        bb = getattr(getattr(model, 'model', model), 'visual_3d', None) or getattr(model, 'visual_3d', None)
+        xa_lr = getattr(bb, 'crossattn_lr', None) if bb is not None else None
+        xa_wd = getattr(bb, 'crossattn_weight_decay', None) if bb is not None else None
+        groups = [(vit_lr, vit_parameters, None), (aligner_lr, aligner_parameters, None),
+                  (args.learning_rate, llm_parameters, None)]
+        if xa_lr is not None or xa_wd is not None:
+            is_xa = lambda n: '.cross_blocks.' in n and 'visual_3d' in n  # noqa: E731
+            xa = [(n, p) for _, ps, _ in groups for n, p in ps if is_xa(n)]
+            groups = [(lr, [(n, p) for n, p in ps if not is_xa(n)], None) for lr, ps, _ in groups]
+            groups.append((xa_lr if xa_lr is not None else vit_lr, xa, xa_wd))
+            logger.info(f'cross-attn group: {len(xa)} tensors, lr={groups[-1][0]}, '
+                        f'weight_decay={xa_wd if xa_wd is not None else args.weight_decay}')
+        for lr, parameters, wd_override in groups:
+            for use_wd, wd in zip([False, True], [0., args.weight_decay if wd_override is None else wd_override]):
                 if use_wd:
                     params = [p for n, p in parameters if n in decay_parameters]
                 else:

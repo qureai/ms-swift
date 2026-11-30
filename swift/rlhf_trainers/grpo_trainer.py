@@ -121,6 +121,7 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
                 f'Please increase the size of eval_dataset or set a larger value for split_dataset_ratio.')
 
         self._prepare_liger_loss()
+        self._prepare_curriculum_sft()
         self._prepare_metrics()
 
         # Ensure each process receives a unique seed to prevent duplicate completions when generating with
@@ -373,6 +374,9 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
                     output_reward_func = reward_func(completions, **reward_kwargs)
                     output_reward_func = [reward if reward is not None else torch.nan for reward in output_reward_func]
                     rewards_per_func[:, i] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
+
+        # curriculum: queue SFT examples for prompts that are invalid for the current reward stage
+        self._curriculum_collect_sft(inputs)
 
         # Execute async reward functions in parallel using asyncio.gather
         # Process in original order to maintain correspondence with reward_func_names
@@ -1007,11 +1011,112 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
         if self.use_liger_loss:
             unwrapped_model = self.accelerator.unwrap_model(model)
             forward_kwargs = self._prepare_model_inputs(inputs)
-            return self._forward_redirection(model, unwrapped_model,
+            loss = self._forward_redirection(model, unwrapped_model,
                                              lambda *_, **__: self.compute_liger_loss(unwrapped_model, inputs),
                                              **forward_kwargs)
         else:
-            return self._compute_loss(model, inputs)
+            loss = self._compute_loss(model, inputs)
+        if self._curr_sft_enabled and model.training:
+            loss = loss + self._curriculum_sft_loss(model, loss)
+        return loss
+
+    # ------------------------------------------------------------------------------------------------- #
+    #  Curriculum SFT loss on prompts that are INVALID for the current reward stage (opt-in).            #
+    #  The reward function exposes `last_row_meta` ([{'valid', 'sft_weight', ...}] per row); invalid     #
+    #  rows with sft_weight > 0 are queued as (prompt + reference answer) SFT examples and a weighted     #
+    #  CE term on them is added to the RL loss. Configured by the `sft_loss` section of the curriculum   #
+    #  file named in RADREWARD_CURRICULUM; disabled when no stage sets an invalid sft_loss_weight > 0.    #
+    # ------------------------------------------------------------------------------------------------- #
+    def _prepare_curriculum_sft(self):
+        self._curr_sft_enabled = False
+        self._curr_sft_buffer = deque()
+        self._curr_sft_seen = deque(maxlen=4096)
+        path = os.getenv('RADREWARD_CURRICULUM')
+        if not path:
+            return
+        import json as _json
+        with open(path) as f:
+            txt = f.read()
+        if path.endswith(('.yaml', '.yml')):
+            import yaml
+            cfg = yaml.safe_load(txt) or {}
+        else:
+            cfg = _json.loads(txt)
+        sft = cfg.get('sft_loss') or {}
+        weights = [float((st.get('invalid') or {}).get('sft_loss_weight', 0.0)) for st in cfg.get('stages') or []]
+        self._curr_sft_enabled = bool(sft.get('enabled', True)) and any(w > 0 for w in weights)
+        self._curr_sft_per_step = int(sft.get('max_examples_per_step', 1))
+        self._curr_sft_max_tokens = int(sft.get('max_solution_tokens', 2048))
+        self._curr_sft_buffer = deque(maxlen=int(sft.get('max_buffer', 256)))
+        if self._curr_sft_enabled and self.args.gradient_checkpointing and self.is_deepspeed_enabled:
+            # The SFT term is a second forward in the same micro-step. With reentrant checkpointing each
+            # checkpointed segment runs its own inner backward, so ZeRO's per-parameter reduce hook fires
+            # once per forward ("Gradient computed twice for this partition"). Non-reentrant is required.
+            gc_kwargs = self.args.gradient_checkpointing_kwargs or {}
+            if gc_kwargs.get('use_reentrant') is not False:
+                raise ValueError('curriculum sft_loss with DeepSpeed + gradient_checkpointing needs '
+                                 'gradient_checkpointing_kwargs: {"use_reentrant": false} in the training yaml '
+                                 '(or set sft_loss.enabled: false in the curriculum file)')
+        logger.info(f'curriculum SFT loss on invalid prompts: enabled={self._curr_sft_enabled} '
+                    f'per_step={self._curr_sft_per_step} max_solution_tokens={self._curr_sft_max_tokens} '
+                    f'stage weights={weights}')
+
+    def _curriculum_collect_sft(self, inputs: DataType) -> None:
+        """Queue (prompt + reference answer) SFT examples for the invalid rows of this reward call."""
+        if not self._curr_sft_enabled or not self.model.training:
+            return
+        meta = None
+        for f in self.reward_funcs:
+            m = getattr(f, 'last_row_meta', None)
+            if m is not None and len(m) == len(inputs):
+                meta = m
+                break
+        if not meta:
+            return
+        import json as _json
+        tok = self.template.tokenizer
+        for inp, mt in zip(inputs, meta):
+            w = float(mt.get('sft_weight') or 0.0)
+            sol = inp.get('solution')
+            if mt.get('valid', True) or w <= 0 or not isinstance(sol, str) or not sol.strip():
+                continue
+            msgs = list(inp['messages'])
+            if msgs and msgs[-1].get('role') == 'assistant':       # drop the sampled completion
+                msgs = msgs[:-1]
+            key = _json.dumps([msgs, sol[:256]], ensure_ascii=False, default=str)
+            if key in self._curr_sft_seen:                         # one example per prompt (12 rollouts share it)
+                continue
+            self._curr_sft_seen.append(key)
+            ids = tok.encode(sol, add_special_tokens=False)
+            if len(ids) > self._curr_sft_max_tokens:
+                sol = tok.decode(ids[:self._curr_sft_max_tokens])
+            row = {'messages': [dict(m) for m in msgs] + [{'role': 'assistant', 'content': sol}]}
+            for k in ('images', 'videos', 'audios'):
+                if inp.get(k):
+                    row[k] = inp[k]
+            self._curr_sft_buffer.append((row, w))
+
+    def _curriculum_sft_loss(self, model, ref_loss: torch.Tensor) -> torch.Tensor:
+        """Weighted SFT cross-entropy on up to max_examples_per_step queued invalid-prompt examples."""
+        zero = ref_loss.new_zeros(())
+        if not self._curr_sft_buffer:
+            return zero
+        items = [self._curr_sft_buffer.popleft() for _ in range(min(self._curr_sft_per_step,
+                                                                    len(self._curr_sft_buffer)))]
+        try:
+            with self._template_context(self.template):
+                encoded = [self.template.encode(row) for row, _ in items]
+                batch = to_device(self.template.data_collator(encoded), self.model.device)
+            batch.pop('loss_scale', None)
+            out = model(**batch)                     # labels in batch -> HF / Liger fused CE (mean over tokens)
+            sft = out.loss if hasattr(out, 'loss') else out[0]
+        except Exception as e:                       # never break RL training on a bad SFT example
+            logger.warning(f'curriculum SFT loss skipped ({type(e).__name__}: {str(e)[:200]})')
+            return zero
+        w = sum(wi for _, wi in items) / len(items)
+        self._metrics['train']['curriculum/sft_loss'].append(float(sft.detach()))
+        self._metrics['train']['curriculum/sft_examples'].append(float(len(items)))
+        return w * sft.to(ref_loss.dtype)
 
     def _compute_loss(self, model, inputs):
         mode = 'train' if self.model.training else 'eval'

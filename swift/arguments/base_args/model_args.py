@@ -119,6 +119,16 @@ class ModelArguments:
     #   'tile': warm-start the new CT-window channels from the pretrained filters (mean-of-source, rescaled)
     #     so the pretrained encoder is useful from step 0.
     vision_3d_patch_init: Literal['random', 'tile'] = 'random'
+    # vision_3d_{patch,temporal_patch,merge}_size_override (19-Nov): re-patch the 3D encoder away from the source
+    #   tower's own geometry (Qwen3.5: patch 16, temporal patch 2, spatial merge 2), e.g. 8 / 4 / 4 = finer in-plane
+    #   patches + a deeper conv in z + a 4x4 merge (one merged token still covers 32x32 px; the ViT sees 4x the
+    #   patches). The pretrained/trained patch kernel is RESAMPLED to the new kernel (geometry.py) and a merge that
+    #   is a multiple of the source merge becomes a two-stage merger (pretrained merger per 2x2 sub-block + a new
+    #   averaging-initialised stage), so a warm start keeps every trained weight. None = keep (or, on reload, the
+    #   checkpoint's saved geometry).
+    vision_3d_patch_size_override: Optional[int] = None
+    vision_3d_temporal_patch_size_override: Optional[int] = None
+    vision_3d_merge_size_override: Optional[int] = None
     vision_3d_max_tokens: Optional[int] = None
     vision_3d_resampler: Literal['none', 'perceiver'] = 'none'
     vision_3d_resampler_depth: int = 2
@@ -140,7 +150,32 @@ class ModelArguments:
     vision_3d_slowfast: bool = False
     vision_3d_fast_grid: str = '4,8,8'
     vision_3d_fast_pool: Literal['avg', 'max', 'avgmax'] = 'avgmax'
-    vision_3d_slow_max_tokens: int = 4096
+    # None = the checkpoint's saved value on reload, else 4096. An explicitly passed value now WINS over the saved one
+    # (19-Nov: the 16-Nov smoke passed 20000 but the warm checkpoint's saved 12000 silently won).
+    vision_3d_slow_max_tokens: Optional[int] = None
+    # 25-Nov: push the LLM onto the slow path. TRAINING ONLY (never applied at inference / not saved in the config).
+    # vision_3d_fast_dropout: probability of zeroing fast tokens in the LLM input (after the splice; the encoder,
+    #   PS3 crop selection and the slow K/V are untouched). mode 'sample' = drop ALL fast tokens of that sample
+    #   with prob p (the model must answer from slow tokens + PS3 crops); 'token' = drop each fast token with prob p.
+    vision_3d_fast_dropout: float = 0.0
+    vision_3d_fast_dropout_mode: Literal['sample', 'token'] = 'sample'
+    # vision_3d_crossattn_lr / _weight_decay: own optimizer group for visual_3d.cross_blocks.* (None = unchanged:
+    #   cross blocks follow --vit_lr / --aligner_lr as before, with the global weight decay).
+    vision_3d_crossattn_lr: Optional[float] = None
+    vision_3d_crossattn_weight_decay: Optional[float] = None
+    # 26-Nov: source of the SLOW (cross-attn K/V) tokens. 'merged' = the final merged tokens (old behaviour; the fast
+    # grid pools the same tokens, so in-plane the two had equal resolution). 'stage1' = the two-stage merger's FIRST
+    # stage (re-patched encoder only): r x the in-plane resolution, r^2 x the tokens, same feature space (stage 2 is
+    # an averaging-initialised Linear over them). The K/V cap scales by r^2. None = the checkpoint's saved value,
+    # else 'merged'. Saved in vision_3d_config.
+    vision_3d_slow_source: Optional[str] = None
+    # 26-Nov speed: run the vision tower's RoPE in bf16 instead of upcasting q/k to fp32 in every block (measured -16%
+    # per ViT block fwd+bwd, outputs within 0.1%). Patches transformers' Qwen3.5/Qwen3-VL apply_rotary_pos_emb_vision.
+    vision_3d_rope_bf16: bool = False
+    # 26-Nov: kernel for Qwen3.5's Gated-DeltaNet (linear attention) layers. 'auto' = fla when installed, EXCEPT on Hopper
+    # (sm_90) with Triton in [3.4.0, 3.7.1) and no tilelang, where fla's chunk_bwd_dqkwg is wrong (fla #640; fla raises)
+    # -> torch fallback (correct, slower). 'fla' / 'torch' force one.
+    linear_attn_kernel: str = 'auto'
     # vision_3d_crossattn_every_n: insert the gated cross-attention on every N-th FULL-attention decoder
     #   layer (1 => all full-attn layers). Cross-attn params train at the base --learning_rate (they live in
     #   the LLM), are zero-gated at init (identity), and are saved in the main model state_dict.
@@ -165,6 +200,74 @@ class ModelArguments:
     vision_3d_aux_mldecoder_lambda: float = 0.0
     vision_3d_aux_label_table: Optional[str] = None
     vision_3d_aux_tags: Optional[str] = None
+    # --- Grounding (GROUNDING_3D.md). All default OFF => current behaviour exactly. ---
+    # vision_3d_fast_rope_3d (B1): give the fast <video> tokens real 3D M-RoPE positions (z, y, x) over the
+    #   fast grid instead of a 1D ramp. Slow-fast only. New runs / warm-starts, not a mid-run resume.
+    # vision_3d_fast_grid_override (D2): "Tf,Hf,Wf" that WINS over a warm-start checkpoint's saved fast grid
+    #   (plain --vision_3d_fast_grid is overridden by the saved one). proj_fast shapes are grid-independent.
+    vision_3d_fast_rope_3d: bool = False
+    vision_3d_fast_grid_override: Optional[str] = None
+    # vision_3d_crossattn_pos (B2): add each slow token's normalised (z, y, x) (raw + n_freq Fourier bands) to
+    #   its cross-attn key and value via separate zero-initialised Linears (identity at start; old checkpoints
+    #   load). Covers low-res tokens and PS3 crop tokens (global coordinates). Slow-fast only.
+    vision_3d_crossattn_pos: bool = False
+    vision_3d_crossattn_pos_n_freq: int = 8
+    # vision_3d_ps3 (D3): PS3-style selective high-res. A selection head on the low-res tokens picks K regions
+    #   per volume; native crops of them (crop = "slices,px,px" native, upsampled `zoom`x in-plane) are encoded
+    #   by the same 3D encoder in the global frame and appended to the slow cross-attn K/V. Selection is
+    #   supervised by finding boxes (anatomy channels excluded; see --vision_3d_ps3_exclude_channels and the
+    #   trainer's --vision_3d_ps3_sel_lambda). inject_layers: comma list of vision blocks where crop queries
+    #   also attend to detached low-res context ('' = no injection, phase 1). Slow-fast + Qwen-VL encoder only.
+    vision_3d_ps3: bool = False
+    vision_3d_ps3_k: int = 8
+    vision_3d_ps3_crop: str = '16,96,96'
+    vision_3d_ps3_zoom: float = 2.0
+    vision_3d_ps3_inject_layers: str = ''
+    vision_3d_ps3_exclude_channels: str = 'anat_loc'
+    # Fraction of the K crops centred on GT boxes in TRAINING (rest: predicted + random). None = the checkpoint's
+    #   saved value, else 0.5. Inference always uses predicted crops only, so a lower value narrows that gap.
+    vision_3d_ps3_gt_frac: Optional[float] = None
+    # Option D: also splice the K PS3 crop encodings into the LLM SEQUENCE after the fast tokens (they stay in the
+    #   cross-attn K/V), so the LM itself attends to high-res tokens. +K*crop_tokens <video> tokens per volume.
+    #   None = the checkpoint's saved value, else off. Requires --vision_3d_ps3.
+    vision_3d_ps3_inline: Optional[bool] = None
+    # Visual-embedding scale (05-Nov diagnosis: fast tokens enter the LLM at norm ~125 and crop tokens ~204 vs ~0.67
+    #   for text, so the residual updates barely touch them and their gradient is ~1e-4 / ~1e-6 of text's).
+    #   true = RMS-normalise the fast (and inline crop) embeddings, then a learned per-channel gain initialised to
+    #   `vision_3d_embed_norm_rms` (None = the LLM's mean text-embedding RMS, measured at build time and saved).
+    #   None = the checkpoint's saved value, else off.
+    vision_3d_embed_norm: Optional[bool] = None
+    vision_3d_embed_norm_rms: Optional[float] = None
+    # Dedicated PS3 crop projector (inline crops): EMA-mean-centred crop encoder tokens -> LayerNorm -> MLP
+    #   (initialised from proj_fast with the [t,t] fold) instead of proj_fast([t,t]), which collapsed every crop
+    #   embedding onto one direction (pairwise cos 0.97). None = the checkpoint's saved value, else off.
+    vision_3d_ps3_crop_proj: Optional[bool] = None
+    # Inline crop position embedding: 'zero' = zero-init Linear added raw (original; stayed at norm ~0.2 vs content
+    #   ~204); 'scaled' = Linear (default init) -> RMS norm with a gain at half the content scale, trained at
+    #   --aligner_lr. 'scaled' requires --vision_3d_embed_norm. None = the checkpoint's saved value, else 'zero'.
+    vision_3d_ps3_inline_pos: Optional[str] = None
+    # 06-Nov: M-RoPE positions of the inline crop tokens. 'slot' = fixed slots after the fast grid (original: a crop's
+    #   position says which crop it is, not where it is); 'spatial' = each crop token at its TRUE volume location in
+    #   the fast grid's frame (fractional, between the fast cells it covers), so attention that finds a region in the
+    #   fast grid finds the crops showing it. No parameters. None = the checkpoint's saved value, else 'slot'.
+    vision_3d_ps3_inline_rope: Optional[str] = None
+    # PS3 GT-centre jitter during training, as a fraction of the crop size (None = saved / PS3 default 0.25). For the
+    #   two-pass zoom, pass-1 centres are off by ~ a fast cell: jitter 0.5 of a 96-px crop ~ +-0.75 of a 16x8x8 cell.
+    vision_3d_ps3_jitter: Optional[float] = None
+    # vision_3d_crossattn_gate_mode (Fix 1): 'tanh' = legacy zero-init tanh gate (diagnosed dead: the gate never
+    #   opened in any slow-fast run); 'zero_out' = zero-init o_proj + linear (1 + gate) scale (identity at init,
+    #   un-gated gradients). None = the checkpoint's saved mode, else 'tanh'.
+    # vision_3d_crossattn_reinit: 'auto' re-initialises the cross-attn blocks (q/k/v fresh, o_proj/gate/k_pos/
+    #   v_pos zero) when a zero_out run warm-starts from a checkpoint whose blocks were trained in tanh mode (their
+    #   weights are noise-drifted); a zero_out checkpoint (resume) is never re-initialised. 'true'/'false' force it.
+    vision_3d_crossattn_gate_mode: Optional[str] = None
+    vision_3d_crossattn_reinit: str = 'auto'
+    # vision_3d_box_head: pointer-attention box head (box_head.py). The LLM hidden state at each `"bbox_3d": [`
+    #   attends over the slow (+PS3) tokens and regresses the box (L1 + GIoU + attention-on-box loss; weights in
+    #   the trainer args). Inference: two-pass refine of generated boxes. Slow-fast only. Off = no modules.
+    vision_3d_box_head: bool = False
+    vision_3d_box_head_dim: int = 512
+    vision_3d_box_head_heads: int = 8
 
     def _init_device_map(self):
         """Prepare device map args"""

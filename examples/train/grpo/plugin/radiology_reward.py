@@ -466,6 +466,56 @@ def has_cls_tag_tokens(text: str) -> bool:
     return bool(_CLS_TAG_UPPER_RE.search(_ASP_MARK_RE.sub(' ', text or '')))
 
 
+ANSWER_FORMATS = ('bbox_list', 'presence_json', 'cls_tags', 'empty', 'other')
+_EMPTY_ANSWER_RE = re.compile(r'^\s*(\{\s*\}|\[\s*\]|\{\s*"findings"\s*:\s*\[\s*\]\s*\})?\s*$')
+# Default expected formats per sub-task for the format penalty (overridable: RADREWARD_FORMAT_EXPECT or the
+# curriculum file's format_penalty.expect). 27_oct eval: 13_oct answered the cls_json prompt with a bbox list
+# ({"findings": [{"bbox_2d": ..}]}) on 35% of eval studies; that scored the same as an empty answer, so RL
+# never pushed it below a weak presence-JSON answer.
+_DEFAULT_FORMAT_EXPECT = {'cls_json': {'presence_json', 'empty'}, 'bbox': {'bbox_list', 'empty'}}
+
+
+def answer_format(text: str) -> str:
+    """Coarse answer format of one (segment of a) rollout, ignoring any ASP block:
+    bbox_list (has "bbox_2d"), presence_json (has a "presence" key), cls_tags (<UPPER_SNAKE> tags),
+    empty ({}, [], {"findings": []} or nothing), other (free text, ontology report, ...)."""
+    t = text or ''
+    span = asp_block_span(t)
+    if span is not None:
+        t = t[:span[0]] + ' ' + t[span[1]:]
+    t = _ASP_MARK_RE.sub(' ', t)
+    if '"bbox_2d"' in t or "'bbox_2d'" in t:
+        return 'bbox_list'
+    if re.search(r'["\']presence["\']\s*:', t):
+        return 'presence_json'
+    if _CLS_TAG_UPPER_RE.search(t):
+        return 'cls_tags'
+    if _EMPTY_ANSWER_RE.match(t):
+        return 'empty'
+    return 'other'
+
+
+def parse_format_expect(spec) -> Dict[str, set]:
+    """'cls_json=presence_json|empty;bbox=bbox_list|empty' or {task: [formats]} -> {task: {formats}}."""
+    if not spec:
+        return {}
+    if isinstance(spec, str):
+        items = {}
+        for part in spec.split(';'):
+            if '=' in part:
+                k, v = part.split('=', 1)
+                items[k] = [x for x in v.split('|') if x.strip()]
+        spec = items
+    out = {}
+    for k, v in spec.items():
+        fm = {str(x).strip() for x in (v if isinstance(v, (list, tuple, set)) else [v])}
+        bad = fm - set(ANSWER_FORMATS)
+        if bad:
+            raise ValueError(f'format penalty: unknown format(s) {sorted(bad)} for task {k!r} (known: {ANSWER_FORMATS})')
+        out[_norm_tag(k)] = fm
+    return out
+
+
 def asp_block_span(text: str) -> Optional[Tuple[int, int]]:
     """(start, end) character span of the ASP block, or None if the text has no ASP opening marker.
     Ends at the closing marker when present; otherwise (legacy <|ASP|> has no close, or the block was
@@ -781,6 +831,13 @@ class RadiologyReportReward(ORM):
         # Persist across batches so the Lagrangian multipliers accumulate over training.
         self._lam_R = self.cfg.w_recall
         self._lam_P = self.cfg.w_precision
+        # When a caller (RadiologyRouter) scores one batch through several calls -- compound rows are scored
+        # one rollout per call -- it sets _defer_dual so lambda stays FIXED for the whole batch; each call
+        # appends its recall/precision samples here and the router applies ONE update via flush_dual().
+        # Without this, lambda moved between rollouts of the same GRPO group (14_oct bug).
+        self._defer_dual = False
+        self._dual_rec: List[float] = []
+        self._dual_prec: List[float] = []
         self.gt_key = os.getenv('RADREWARD_GT_KEY', 'solution')
         self.vocab = load_vocab()
         self.families = load_families()                  # {tag: family} for subtype partial credit ({} = off)
@@ -1215,16 +1272,33 @@ class RadiologyReportReward(ORM):
             # measure recall ONLY over studies where it is defined (W_gt>0); silence on normal / no-in-vocab
             # -GT studies no longer counts as free recall=1.0 and can't relax lambda_recall (collapse fix).
             rec_vals = [r for r, d in zip(comp['recall'], rec_defined) if d]
-            mR = (sum(rec_vals) / len(rec_vals)) if rec_vals else c.recall_target   # none scorable -> no step
-            mP = sum(comp['precision']) / len(comp['precision'])
-            self._lam_R = min(c.lambda_max, max(c.lambda_min, self._lam_R + c.dual_lr * (c.recall_target - mR)))
-            self._lam_P = min(c.lambda_max, max(c.lambda_min, self._lam_P + c.dual_lr * (c.precision_target - mP)))
+            if self._defer_dual:                         # router batch in progress: buffer, update once later
+                self._dual_rec.extend(rec_vals)
+                self._dual_prec.extend(comp['precision'])
+            else:
+                self._dual_step(rec_vals, comp['precision'])
         # log the (constant-per-batch) multipliers alongside the components for wandb
         comp['lambda_recall'] = [self._lam_R] * len(comp['recall'])
         comp['lambda_precision'] = [self._lam_P] * len(comp['precision'])
 
         self.last_components = comp
         return rewards
+
+    def _dual_step(self, rec_vals: List[float], prec_vals: List[float]) -> None:
+        """One dual-ascent step: lam <- clip(lam + eta*(target - mean)). Recall mean over W_gt>0 samples only."""
+        c = self.cfg
+        if not prec_vals:
+            return
+        mR = (sum(rec_vals) / len(rec_vals)) if rec_vals else c.recall_target   # none scorable -> no step
+        mP = sum(prec_vals) / len(prec_vals)
+        self._lam_R = min(c.lambda_max, max(c.lambda_min, self._lam_R + c.dual_lr * (c.recall_target - mR)))
+        self._lam_P = min(c.lambda_max, max(c.lambda_min, self._lam_P + c.dual_lr * (c.precision_target - mP)))
+
+    def flush_dual(self) -> None:
+        """Apply ONE dual-ascent step from everything buffered while _defer_dual was set, then clear."""
+        if self.cfg.dual_ascent and self._dual_prec:
+            self._dual_step(self._dual_rec, self._dual_prec)
+        self._dual_rec, self._dual_prec = [], []
 
 
 orms['radiology_report'] = RadiologyReportReward
@@ -1818,6 +1892,296 @@ def segment_completion(text: str, subtasks: List[str]) -> Dict[str, str]:
     return segs
 
 
+# ===================================================================================================== #
+#  CURRICULUM / NORMALIZED COMPONENT REWARD (opt-in: RADREWARD_CURRICULUM=<yaml|json>)                   #
+#                                                                                                       #
+#  When a curriculum file is configured, the router no longer returns the constraint (lambda) mix.      #
+#  Each training stage maximizes a fixed, config-defined weighted average of NORMALIZED components      #
+#  (every component in [0,1] with a fixed meaning). A prompt is VALID for a stage if one of the         #
+#  stage's components applies to its task + ground truth; invalid prompts get a token-overlap reward    #
+#  against the reference answer, and the GRPO trainer adds an SFT loss on their reference answers       #
+#  (weight from the same file; see grpo_trainer._curriculum_*). Nothing here is hardcoded per stage.    #
+#  Without RADREWARD_CURRICULUM the legacy reward (incl. constraint-based RL) is used unchanged.        #
+# ===================================================================================================== #
+
+# '"<tag>": { ... "presence": true|false' -- the inner [^{}]*? cannot cross a brace, so a section name
+# ("general": {"nodules": {...}}) never matches; works for nested, flat and {"presence": {...}} layouts.
+_PRESENCE_SLOT_RE = re.compile(r'"([^"{}\[\]]+)"\s*:\s*\{[^{}]*?"presence"\s*:\s*(true|false)', re.I)
+_PRESENCE_VAL_RE = re.compile(r'"presence"\s*:\s*(true|false)', re.I)
+
+CURRICULUM_COMPONENTS = ('embedding', 'presence_logprob', 'balanced_acc', 'bbox', 'kgraph', 'token_acc', 'legacy')
+_DEFAULT_COMPONENT_TASKS = {
+    'embedding': ['ontology', 'asp'],            # report text vs GT report / ASP sections vs GT sections
+    'presence_logprob': ['cls_json'],            # needs explicit true/false presence tokens
+    'balanced_acc': ['cls_json', 'cls_tokens', 'ontology'],
+    'bbox': ['bbox'],
+    'kgraph': ['kgraph'],
+    'token_acc': ['*'],
+    'legacy': ['*'],
+}
+
+
+# The body of a JSON string list under one of the keys, up to its ']' or the end of the text (a truncated
+# list still counts). It cannot cross a bracket or brace, so the scan is linear.
+_JSON_STR_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+
+
+def _keyed_list_re(keys) -> 're.Pattern':
+    alt = '|'.join(re.escape(k) for k in keys)
+    return re.compile(r'"(?:' + alt + r')"\s*:\s*\[([^\[\]{}]*)(?:\]|$)', re.I)
+
+
+_DEFAULT_DUP_KEYS = ('presence', 'present', 'absent', 'findings', 'tags')
+_DEFAULT_DUP_LIST_RE = _keyed_list_re(_DEFAULT_DUP_KEYS)
+
+
+def duplicate_fraction(text: str, list_re: Optional['re.Pattern'] = None) -> float:
+    """Share of repeated tags: within each tag list (a string list under a key of `list_re`, by default
+    presence/present/absent/findings/tags), and across presence-slot tag keys. (items - unique items) /
+    items, pooled over the lists and the slots; 0.0 when there are none. Attribute lists (size, location,
+    characteristics) are parallel columns where repeats are legitimate, so they are not counted.
+    05_nov: in stage 2 cls_json rollouts grew a top-level "presence": [...] list of repeated tags
+    ("effusion" x30, up to 850 items) that presence_logprob never reads."""
+    total = dup = 0
+    rx = list_re or _DEFAULT_DUP_LIST_RE
+    groups = [[_norm_tag(s) for s in _JSON_STR_RE.findall(m.group(1))] for m in rx.finditer(text or '')]
+    groups.append([t for t, _ in presence_slots(text)])
+    for g in groups:
+        g = [t for t in g if t]
+        total += len(g)
+        dup += len(g) - len(set(g))
+    return dup / total if total else 0.0
+
+
+def presence_slots(text: str) -> List[Tuple[str, bool]]:
+    """[(normalized tag, written presence value)] for every presence slot, in document order."""
+    out = []
+    for m in _PRESENCE_SLOT_RE.finditer(text or ''):
+        tag = _norm_tag(m.group(1))
+        if tag and tag != 'presence':
+            out.append((tag, m.group(2).lower() == 'true'))
+    return out
+
+
+def presence_slot_probs(text: str, token_ids, logprobs, true_ids: frozenset,
+                        false_ids: frozenset) -> Tuple[Dict[str, float], bool]:
+    """{tag: P(true)} from the rollout's own presence tokens, and whether real probabilities were used.
+
+    P(true) = exp(lp) if 'true' was sampled at the slot, else 1 - exp(lp) (the slot is ~always true/false,
+    the same approximation as the Brier term). The k-th true/false token is paired with the k-th presence
+    slot; if the counts disagree (a stray boolean elsewhere, a presence value without a tag key, missing
+    token data) the written values are used as hard 0/1 probabilities instead (flag = False)."""
+    slots = presence_slots(text)
+    if not slots:
+        return {}, False
+    probs: List[float] = []
+    ok = False
+    if token_ids and logprobs and len(token_ids) == len(logprobs):
+        seq = []
+        for tid, lp in zip(token_ids, logprobs):
+            if isinstance(lp, (list, tuple)):
+                lp = lp[0] if lp else None
+            if lp is None:
+                continue
+            if tid in true_ids:
+                seq.append(math.exp(float(lp)))
+            elif tid in false_ids:
+                seq.append(1.0 - math.exp(float(lp)))
+        if len(seq) == len(slots) == len(_PRESENCE_VAL_RE.findall(text)):
+            probs, ok = seq, True
+    if not ok:
+        probs = [1.0 if v else 0.0 for _, v in slots]
+    acc: Dict[str, List[float]] = {}
+    for (tag, _), p in zip(slots, probs):
+        acc.setdefault(tag, []).append(min(1.0, max(0.0, p)))
+    return {t: sum(v) / len(v) for t, v in acc.items()}, ok
+
+
+def _family_lookup(tag: str, written: Dict[str, float], families: Dict[str, frozenset]) -> Optional[float]:
+    """Best written probability among tags sharing a clinical family with `tag` (None if none)."""
+    fam = families.get(tag)
+    if not fam:
+        return None
+    vals = [p for w, p in written.items() if families.get(w) and (families[w] & fam)]
+    return max(vals) if vals else None
+
+
+def soft_presence_score(tag_p: Dict[str, float], gt_pos: Set[str], universe: Optional[Set[str]],
+                        miss_pos: float = 0.0, miss_neg: float = 1.0, families: Optional[Dict] = None,
+                        family_credit: float = 0.0) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+    """Class-balanced soft presence score in [0,1] (0.5 = chance): ( mean_{GT-true} P(true)
+    + mean_{GT-false} (1 - P(true)) ) / 2, i.e. (soft sensitivity + soft specificity) / 2 = (Youden+1)/2.
+    A GT-true tag the model did not write scores `miss_pos` (or family_credit x the best same-family
+    written tag); a GT-false tag it did not write scores `miss_neg` (a confident 'false'). Negatives are
+    the `universe` minus GT positives (universe=None -> only tags the model wrote). Returns
+    (score, soft_sens, soft_spec); a side with no tags is dropped (normal study -> spec only)."""
+    pos_vals = []
+    for t in gt_pos:
+        if t in tag_p:
+            pos_vals.append(tag_p[t])
+        else:
+            fp = _family_lookup(t, tag_p, families or {}) if family_credit > 0 else None
+            pos_vals.append(family_credit * fp if fp is not None else miss_pos)
+    neg = (universe - gt_pos) if universe is not None else {t for t in tag_p if t not in gt_pos}
+    neg_vals = [1.0 - tag_p[t] if t in tag_p else miss_neg for t in neg]
+    sens = sum(pos_vals) / len(pos_vals) if pos_vals else None
+    spec = sum(neg_vals) / len(neg_vals) if neg_vals else None
+    parts = [x for x in (sens, spec) if x is not None]
+    return (sum(parts) / len(parts) if parts else None), sens, spec
+
+
+def balanced_accuracy(pred: Set[str], gt_pos: Set[str], universe: Set[str], families: Optional[Dict] = None,
+                      family_credit: float = 0.0) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+    """Hard (sensitivity + specificity) / 2 over `universe` (0.5 = chance, 1 = perfect). A missed GT tag
+    earns `family_credit` if a same-family tag was predicted. Normal study (no GT positives) -> spec."""
+    pred = pred & universe
+    sens = None
+    if gt_pos:
+        hit = 0.0
+        for t in gt_pos:
+            if t in pred:
+                hit += 1.0
+            elif family_credit > 0 and families and families.get(t) and any(
+                    families.get(p) and (families[p] & families[t]) for p in pred - gt_pos):
+                hit += family_credit
+        sens = hit / len(gt_pos)
+    neg = universe - gt_pos
+    spec = (1.0 - len(pred - gt_pos) / len(neg)) if neg else None
+    parts = [x for x in (sens, spec) if x is not None]
+    return (sum(parts) / len(parts) if parts else None), sens, spec
+
+
+def token_overlap(a: List, b: List, metric: str = 'f1', max_tokens: int = 2048) -> float:
+    """Similarity in [0,1] between a rollout's tokens `a` and the reference tokens `b`:
+    'f1' (multiset token F1), 'prefix' (position-wise match / longer length), 'lcs' (difflib ratio)."""
+    a, b = list(a)[:max_tokens], list(b)[:max_tokens]
+    if not a and not b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    if metric == 'prefix':
+        return sum(x == y for x, y in zip(a, b)) / max(len(a), len(b))
+    if metric == 'lcs':
+        import difflib
+        return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
+    from collections import Counter
+    m = sum((Counter(a) & Counter(b)).values())
+    if m == 0:
+        return 0.0
+    p, r = m / len(a), m / len(b)
+    return 2 * p * r / (p + r)
+
+
+class CurriculumConfig:
+    """Parsed curriculum file (yaml or json). See examples/train/grpo/curriculum/*.yaml for the schema."""
+
+    def __init__(self, cfg: Dict[str, Any], path: str = ''):
+        self.path = path
+        self.schedule = str(cfg.get('schedule', 'fraction'))
+        if self.schedule not in ('fraction', 'step'):
+            raise ValueError(f"curriculum 'schedule' must be fraction|step, got {self.schedule!r}")
+        ct = dict(_DEFAULT_COMPONENT_TASKS)
+        ct.update({k: list(v) for k, v in (cfg.get('component_tasks') or {}).items()})
+        self.component_tasks = {k: {_norm_tag(t) if t != '*' else '*' for t in v} for k, v in ct.items()}
+        pres = cfg.get('presence') or {}
+        self.pres_universe = str(pres.get('universe', 'vocab'))          # vocab | written
+        self.pres_miss_pos = float(pres.get('missing_positive', 0.0))
+        self.pres_miss_neg = float(pres.get('missing_negative', 1.0))
+        self.pres_family_credit = float(pres.get('family_credit', 0.0))
+        self.pres_require_logprobs = bool(pres.get('require_logprobs', False))
+        bal = cfg.get('balanced_acc') or {}
+        self.bal_family_credit = float(bal.get('family_credit', 0.0))
+        emb = cfg.get('embedding') or {}
+        self.asp_component = str(emb.get('asp_component', 'sections'))
+        tok = cfg.get('token_acc') or {}
+        self.tok_metric = str(tok.get('metric', 'f1'))
+        self.tok_max = int(tok.get('max_tokens', 2048))
+        self.apply_penalties = bool(cfg.get('apply_penalties', True))
+        # Wrong-format multiplier (overrides RADREWARD_FORMAT_* in curriculum mode when the block is present).
+        fp = cfg.get('format_penalty')
+        self.format_penalty = None
+        if fp is not None:
+            self.format_penalty = {
+                'mult': float(fp.get('mult', 1.0)),
+                # multiplier for a wrong-format PART of a compound answer (e.g. cls_json missing from a
+                # cls_json,ontology answer); defaults to `mult`
+                'compound_mult': float(fp.get('compound_mult', fp.get('mult', 1.0))),
+                'expect': parse_format_expect(fp.get('expect')) or {k: set(v) for k, v in _DEFAULT_FORMAT_EXPECT.items()},
+                'apply_to_invalid': bool(fp.get('apply_to_invalid', True)),
+            }
+        # Truncation multiplier: a rollout cut at max_completion_length (swift's is_truncated) -> score x mult
+        # (overrides RADREWARD_TRUNC_* in curriculum mode when the block is present).
+        tp = cfg.get('truncation_penalty')
+        self.truncation_penalty = None
+        if tp is not None:
+            self.truncation_penalty = {
+                'mult': float(tp.get('mult', 1.0)),
+                'tasks': {_norm_tag(t) if t != '*' else '*' for t in (tp.get('tasks') or ['*'])},
+                'apply_to_invalid': bool(tp.get('apply_to_invalid', True)),
+            }
+        # Duplicate penalty: score x max(min_mult, 1 - scale * duplicate_fraction) for rows of `tasks`.
+        # Absent = off.
+        dp = cfg.get('duplicate_penalty')
+        self.duplicate_penalty = None
+        if dp is not None:
+            self.duplicate_penalty = {
+                'scale': float(dp.get('scale', 1.0)),
+                'min_mult': float(dp.get('min_mult', 0.0)),
+                'tasks': {_norm_tag(t) if t != '*' else '*' for t in (dp.get('tasks') or ['cls_json'])},
+                'apply_to_invalid': bool(dp.get('apply_to_invalid', True)),
+                'list_re': _keyed_list_re(dp.get('list_keys') or _DEFAULT_DUP_KEYS),
+            }
+        self.log_all_components = bool(cfg.get('log_all_components', False))
+        self.baseline = {}
+        bf = cfg.get('baseline_file')
+        if bf:
+            with open(bf) as f:
+                self.baseline = {_norm_tag(k): float(v) for k, v in json.load(f).items()}
+        self.sft = dict(cfg.get('sft_loss') or {})
+        self.stages = []
+        last = -1.0
+        for k, st in enumerate(cfg.get('stages') or []):
+            comps = {str(c): float(w) for c, w in (st.get('components') or {}).items()}
+            bad = [c for c in comps if c not in CURRICULUM_COMPONENTS]
+            if bad or not comps or any(w < 0 for w in comps.values()):
+                raise ValueError(f'curriculum stage {k}: bad components {comps} (known: {CURRICULUM_COMPONENTS})')
+            until = float(st.get('until', float('inf')))
+            if until <= last:
+                raise ValueError(f"curriculum stage {k}: 'until' must increase ({until} <= {last})")
+            last = until
+            inv = st.get('invalid') or {}
+            self.stages.append({
+                'name': str(st.get('name', f'stage{k}')), 'index': k, 'until': until, 'components': comps,
+                'valid_if': [str(c) for c in (st.get('valid_if') or list(comps))],
+                'invalid_reward': str(inv.get('reward', 'token_acc')),          # token_acc | zero
+                'invalid_sft_weight': float(inv.get('sft_loss_weight', 0.0)),
+            })
+        if not self.stages:
+            raise ValueError(f'curriculum file {path} has no stages')
+
+    @staticmethod
+    def load(path: str) -> 'CurriculumConfig':
+        with open(path) as f:
+            txt = f.read()
+        if path.endswith(('.yaml', '.yml')):
+            import yaml
+            cfg = yaml.safe_load(txt)
+        else:
+            cfg = json.loads(txt)
+        return CurriculumConfig(cfg or {}, path)
+
+    def stage_at(self, step: int, max_steps: int) -> Dict[str, Any]:
+        x = (step / max_steps) if (self.schedule == 'fraction' and max_steps) else float(step)
+        for st in self.stages:
+            if x < st['until']:
+                return st
+        return self.stages[-1]
+
+    def task_allowed(self, component: str, subtask: str) -> bool:
+        allowed = self.component_tasks.get(component, set())
+        return '*' in allowed or _norm_tag(subtask) in allowed
+
+
 class RadiologyRouter(ORM):
     """Single reward that dispatches per row on the dataset `task` column.
 
@@ -1860,10 +2224,61 @@ class RadiologyRouter(ORM):
         self._asp_ramp = max(1.0, float(os.getenv('RADREWARD_ASP_RAMP_TOK', '2500') or 2500))
         self._asp_pen_tasks = {_norm_tag(s) for s in os.getenv('RADREWARD_ASP_PEN_TASKS', 'cls_tokens').split(',')
                                if s.strip()}
-        if self._notag_mult < 1.0 or self._asp_pen_max > 0:
+        # Wrong-format penalty: a sub-task answer whose answer_format() is not in its expected set (e.g. a bbox
+        # list written for the cls_json presence prompt) has that sub-task's score multiplied by this.
+        # 1.0 = off. With 0.0 a wrong-format answer scores below an empty one (which still earns spec/normal
+        # credit), so GRPO ranks it last in its group.
+        self._fmt_mult = float(os.getenv('RADREWARD_FORMAT_MULT', '1.0') or 1.0)
+        # same, for a wrong-format part of a COMPOUND answer (default = RADREWARD_FORMAT_MULT). 28_oct: SFT
+        # almost never writes the cls_json part of cls_json,ontology answers (18/18648 13_oct rollouts did),
+        # so 0 here zeroes nearly every such rollout (no signal) unless that is the intent.
+        self._fmt_mult_compound = float(os.getenv('RADREWARD_FORMAT_COMPOUND_MULT', '') or self._fmt_mult)
+        self._fmt_expect = parse_format_expect(os.getenv('RADREWARD_FORMAT_EXPECT')) or \
+            {k: set(v) for k, v in _DEFAULT_FORMAT_EXPECT.items()}
+        self._fmt_apply_invalid = True
+        # Curriculum / normalized-component mode (opt-in). Unset -> legacy reward incl. constraint RL.
+        cpath = os.getenv('RADREWARD_CURRICULUM')
+        self._curr: Optional[CurriculumConfig] = CurriculumConfig.load(cpath) if cpath else None
+        if self._curr is not None and self._curr.format_penalty is not None:     # the curriculum file wins
+            self._fmt_mult = self._curr.format_penalty['mult']
+            self._fmt_mult_compound = self._curr.format_penalty['compound_mult']
+            self._fmt_expect = self._curr.format_penalty['expect']
+            self._fmt_apply_invalid = self._curr.format_penalty['apply_to_invalid']
+        # Truncation penalty: a rollout that hit max_completion_length (never closed its answer) has its reward
+        # multiplied by this, for rows whose sub-tasks intersect RADREWARD_TRUNC_TASKS ('*' = all). 1.0 = off.
+        # 30_oct: under the embedding reward 28_oct ASP rollouts drifted from 15% to 99% truncated (longer
+        # sections kept scoring higher and nothing penalized never reaching |</ASP>|).
+        self._trunc_mult = float(os.getenv('RADREWARD_TRUNC_MULT', '1.0') or 1.0)
+        self._trunc_tasks = {_norm_tag(s) if s.strip() != '*' else '*'
+                             for s in os.getenv('RADREWARD_TRUNC_TASKS', '*').split(',') if s.strip()}
+        self._trunc_apply_invalid = True
+        if self._curr is not None and self._curr.truncation_penalty is not None:  # the curriculum file wins
+            self._trunc_mult = self._curr.truncation_penalty['mult']
+            self._trunc_tasks = self._curr.truncation_penalty['tasks']
+            self._trunc_apply_invalid = self._curr.truncation_penalty['apply_to_invalid']
+        if self._trunc_mult < 1.0:
+            logger.info(f'radiology router: truncation mult={self._trunc_mult} tasks={sorted(self._trunc_tasks)} '
+                        f'apply_to_invalid={self._trunc_apply_invalid}')
+        self._dup = self._curr.duplicate_penalty if self._curr is not None else None
+        if self._dup is not None:
+            logger.info(f"radiology router: duplicate penalty scale={self._dup['scale']} "
+                        f"min_mult={self._dup['min_mult']} tasks={sorted(self._dup['tasks'])} "
+                        f"apply_to_invalid={self._dup['apply_to_invalid']}")
+        if self._notag_mult < 1.0 or self._asp_pen_max > 0 or self._fmt_mult < 1.0 or self._fmt_mult_compound < 1.0:
             logger.info(f'radiology router: cls_tokens no-tag mult={self._notag_mult} | ASP length penalty '
                         f'max={self._asp_pen_max} free={self._asp_free:.0f} ramp={self._asp_ramp:.0f} '
-                        f'tasks={sorted(self._asp_pen_tasks)}')
+                        f'tasks={sorted(self._asp_pen_tasks)} | wrong-format mult={self._fmt_mult} '
+                        f'compound_mult={self._fmt_mult_compound} '
+                        f'expect={ {k: sorted(v) for k, v in self._fmt_expect.items()} }')
+        self._curr_stage_logged = None
+        # Per-row metadata of the LAST call, read by the GRPO trainer (invalid rows -> SFT loss):
+        # [{'valid': bool, 'stage': str, 'sft_weight': float}] or None in legacy mode.
+        self.last_row_meta: Optional[List[Dict[str, Any]]] = None
+        if self._curr is not None:
+            logger.info(f'radiology router: CURRICULUM mode from {cpath}: ' + ' | '.join(
+                f"{s['name']} until {s['until']} ({self._curr.schedule}) components={s['components']} "
+                f"valid_if={s['valid_if']} invalid={s['invalid_reward']}/sft {s['invalid_sft_weight']}"
+                for s in self._curr.stages))
 
     def _asp_tokens(self, text: str) -> int:
         """Token length of the ASP block in `text` (0 if none), with the policy tokenizer when available."""
@@ -1876,6 +2291,13 @@ class RadiologyRouter(ORM):
         if tok is not None:
             return len(tok.encode(seg, add_special_tokens=False))
         return int(len(seg) / 3.2)                       # ~chars per token for this tokenizer on ASP text
+
+    def _format_check(self, sub: str, text: str) -> Optional[bool]:
+        """True = wrong format for `sub`, False = ok, None = `sub` has no format expectation."""
+        exp = self._fmt_expect.get(_norm_tag(sub))
+        if not exp:
+            return None
+        return answer_format(text) not in exp
 
     def _asp_mult(self, n_tok: int) -> float:
         if self._asp_pen_max <= 0 or n_tok <= 0:
@@ -1922,6 +2344,307 @@ class RadiologyRouter(ORM):
         return self._sub[self._route(task)]([completion], **kw)[0]
 
     def __call__(self, completions, **kwargs) -> List[float]:
+        """Score one batch with the report reward's dual variables (lambda_recall / lambda_precision) held
+        FIXED for the whole batch, then apply ONE dual-ascent update from all its rows. Compound rows are
+        scored one rollout per report-reward call, so without this lambda moved between rollouts of the same
+        GRPO group and identical answers got different rewards depending on their position (14_oct fix).
+        With RADREWARD_CURRICULUM set, scoring goes through the curriculum path instead."""
+        if self._curr is not None:
+            return self._score_curriculum(completions, **kwargs)
+        self.last_row_meta = None
+        out = self._legacy_scores(completions, **kwargs)
+        if self._trunc_mult < 1.0:
+            n = len(completions)
+            trunc, tasks = _col(kwargs, 'is_truncated', n), _col(kwargs, 'task', n)
+            out = [s * self._trunc_mult if self._trunc_applies(self._subtasks(tasks[i]), trunc[i]) else s
+                   for i, s in enumerate(out)]
+        return out
+
+    def _legacy_scores(self, completions, **kwargs) -> List[float]:
+        """The legacy (constraint-capable) reward with lambda held fixed for the whole call."""
+        self._report._defer_dual = True
+        try:
+            return self._score_batch(completions, **kwargs)
+        finally:
+            self._report._defer_dual = False
+            self._report.flush_dual()
+
+    # ------------------------------------------------------------------------------------------------- #
+    #  curriculum scoring                                                                               #
+    # ------------------------------------------------------------------------------------------------- #
+    @staticmethod
+    def _row_kwargs(kwargs: dict, idxs: List[int], n: int) -> dict:
+        return {k: ([v[i] for i in idxs] if (isinstance(v, (list, tuple)) and len(v) == n) else v)
+                for k, v in kwargs.items()}
+
+    def _segments(self, completion: str, subs: List[str]) -> Dict[str, str]:
+        return segment_completion(completion, subs) if len(subs) > 1 else {(subs[0] if subs else ''): completion}
+
+    @staticmethod
+    def _sub_reference(ref, sub: str, n_subs: int):
+        try:
+            obj = json.loads(ref) if isinstance(ref, str) else (ref or {})
+        except Exception:
+            obj = {}
+        if n_subs > 1 and isinstance(obj, dict) and sub in obj:
+            obj = obj[sub]
+        return obj if isinstance(obj, dict) else {}
+
+    def _applicable(self, comp: str, sub: str, sref: dict, solution) -> bool:
+        """Does `comp` apply to this sub-task + ground truth? Decided per PROMPT (never per rollout), so
+        all rollouts of a GRPO group share validity."""
+        c = self._curr
+        if not c.task_allowed(comp, sub):
+            return False
+        if comp == 'embedding':
+            if sub == 'asp':
+                return bool(sref.get('sections'))
+            return any(sref.get(k) for k in ('findings_text', 'impression_text', 'reasoning_text'))
+        if comp in ('presence_logprob', 'balanced_acc'):
+            return 'finding_set' in sref
+        if comp == 'bbox':
+            return bool(sref.get('boxes'))
+        if comp == 'kgraph':
+            return bool(sref.get('triples') or sref.get('finding_set'))
+        if comp == 'token_acc':
+            return bool(str(solution or '').strip())
+        return True                                                     # legacy
+
+    def _penalty_mult(self, completion: str, subs: List[str], segs: Dict[str, str]) -> float:
+        """The cls_tokens no-tag, wrong-format and ASP-length multipliers, for one rollout."""
+        mult = 1.0
+        if 'cls_tokens' in subs and self._notag_mult < 1.0 and \
+                not has_cls_tag_tokens(segs.get('cls_tokens', completion)):
+            mult *= self._notag_mult
+        mult *= self._wrong_format_mult(completion, subs, segs)
+        if self._asp_pen_max > 0 and (set(subs) & self._asp_pen_tasks):
+            mult *= self._asp_mult(self._asp_tokens(completion))
+        return mult
+
+    def _dup_mult(self, completion: str, subs: List[str]) -> float:
+        """Duplicate-penalty multiplier for one rollout (1.0 when off or its sub-tasks are not covered)."""
+        d = self._dup
+        if d is None or not ('*' in d['tasks'] or set(subs) & d['tasks']):
+            return 1.0
+        return max(d['min_mult'], 1.0 - d['scale'] * duplicate_fraction(completion, d['list_re']))
+
+    def _trunc_applies(self, subs: List[str], truncated) -> bool:
+        """Was this rollout cut at max_completion_length, and do its sub-tasks fall under the truncation penalty?"""
+        return bool(truncated) and ('*' in self._trunc_tasks or bool(set(subs) & self._trunc_tasks))
+
+    def _wrong_format_mult(self, completion: str, subs: List[str], segs: Dict[str, str]) -> float:
+        """Curriculum rows: product over sub-tasks of the wrong-format multiplier (a compound row's reward is a
+        single weighted average, so a wrong-format part scales the whole row)."""
+        fm = self._fmt_mult_compound if len(subs) > 1 else self._fmt_mult
+        if fm >= 1.0:
+            return 1.0
+        mult = 1.0
+        for s in subs:
+            if self._format_check(s, segs.get(s, completion) if len(subs) > 1 else completion):
+                mult *= fm
+        return mult
+
+    def _score_curriculum(self, completions, **kwargs) -> List[float]:
+        c = self._curr
+        n = len(completions)
+        tasks = _col(kwargs, 'task', n)
+        refs = _col(kwargs, 'reference', n)
+        sols = _col(kwargs, 'solution', n)
+        trunc = _col(kwargs, 'is_truncated', n)                         # swift: finish_reason == 'length'
+        ts = kwargs.get('trainer_state')
+        step = int(getattr(ts, 'global_step', 0) or 0)
+        max_steps = int(getattr(ts, 'max_steps', 0) or 0)
+        stage = c.stage_at(step, max_steps)
+        if self._curr_stage_logged != stage['name']:
+            logger.info(f"radiology curriculum: step {step}/{max_steps} -> stage '{stage['name']}' "
+                        f"components={stage['components']}")
+            self._curr_stage_logged = stage['name']
+
+        subs_of = [self._subtasks(t) for t in tasks]
+        segs_of = [self._segments(completions[i], subs_of[i]) for i in range(n)]
+        sref_of = [{s: self._sub_reference(refs[i], s, len(subs_of[i])) for s in subs_of[i]} for i in range(n)]
+
+        # ---- per-prompt applicability -> validity ----
+        def applicable_subs(i, comp):
+            return [s for s in subs_of[i] if self._applicable(comp, s, sref_of[i][s], sols[i])]
+
+        valid = [any(applicable_subs(i, cp) for cp in stage['valid_if']) for i in range(n)]
+        need = {cp for cp in stage['components']} | ({'token_acc'} if not all(valid) else set())
+        if c.log_all_components:
+            need |= set(CURRICULUM_COMPONENTS) - {'legacy'}
+
+        # ---- component values: vals[comp][i] = mean over applicable sub-tasks (None = not applicable) ----
+        vals: Dict[str, List[Optional[float]]] = {cp: [None] * n for cp in CURRICULUM_COMPONENTS}
+        extra: Dict[str, List[float]] = {}
+        report = self._report
+        vocab = report.vocab
+
+        def put(comp, i, v):
+            if v is None:
+                return
+            cur = vals[comp][i]
+            vals[comp][i] = v if cur is None else (cur + v) / 2.0       # compound: mean over sub-tasks
+
+        # report-text embedding (absolute (cos+1)/2 averaged over sections; batched over all segments)
+        if 'embedding' in need:
+            idx, preds, gts = [], [], []
+            for i in range(n):
+                for s in applicable_subs(i, 'embedding'):
+                    if s == 'asp':
+                        continue
+                    idx.append(i)
+                    preds.append(parse_report(segs_of[i].get(s, completions[i]), vocab))
+                    gts.append(gt_from_reference(json.dumps(sref_of[i][s]), vocab)
+                               or parse_report(str(sols[i] or ''), vocab))
+            if idx:
+                for i, e in zip(idx, report._embedding_rewards(preds, gts)):
+                    put('embedding', i, e if e is not None else 0.0)
+            aidx = [i for i in range(n) if 'asp' in applicable_subs(i, 'embedding')]
+            if aidx:
+                asp = self._sub['asp']
+                kw = self._row_kwargs(kwargs, aidx, n)
+                kw['reference'] = [json.dumps(sref_of[i]['asp']) for i in aidx]
+                asp([segs_of[i].get('asp', completions[i]) for i in aidx], **kw)
+                lc = getattr(asp, 'last_components', {}) or {}
+                for j, i in enumerate(aidx):
+                    v = (lc.get(c.asp_component) or [None] * len(aidx))[j]
+                    put('embedding', i, float(v) if v is not None else 0.0)
+
+        # presence log-prob score (soft Youden) and hard balanced accuracy
+        if 'presence_logprob' in need or 'balanced_acc' in need:
+            tok_col = _col(kwargs, 'response_token_ids', n)
+            lp_col = _col(kwargs, 'rollout_logprobs', n)
+            true_ids, false_ids = report._get_bool_ids()
+            fams = report.families or {}
+            n_lp = n_hard = 0
+            for i in range(n):
+                for comp in ('presence_logprob', 'balanced_acc'):
+                    if comp not in need:
+                        continue
+                    for s in applicable_subs(i, comp):
+                        gt = gt_from_reference(json.dumps(sref_of[i][s]), vocab)
+                        if gt is None:
+                            continue
+                        gpos = gt.present & vocab
+                        text = segs_of[i].get(s, completions[i])
+                        if comp == 'presence_logprob':
+                            lpi = lp_col[i]
+                            if lpi and isinstance(lpi[0], (list, tuple)) and len(lpi) == 1:
+                                lpi = lpi[0]
+                            tag_p, real = presence_slot_probs(completions[i], tok_col[i], lpi, true_ids, false_ids)
+                            n_lp += int(real)
+                            n_hard += int(not real)
+                            if c.pres_require_logprobs and not real:
+                                tag_p = {}
+                            universe = vocab if c.pres_universe == 'vocab' else None
+                            sc, _, _ = soft_presence_score(tag_p, gpos, universe, c.pres_miss_pos, c.pres_miss_neg,
+                                                           fams, c.pres_family_credit)
+                            put(comp, i, sc if sc is not None else 0.0)
+                        else:
+                            if s == 'cls_tokens':
+                                pset = parse_cls_tokens(text).present
+                            else:
+                                # parse_report reads the sectioned layout; presence_slots also reads the flat
+                                # {"tag": {"presence": ...}} and {"presence": {...}} layouts RL drifts into.
+                                pr = parse_report(text, vocab)
+                                pset = (pr.present if pr.ok else set()) | {t for t, v in presence_slots(text) if v}
+                            sc, _, _ = balanced_accuracy(pset, gpos, vocab, fams, c.bal_family_credit)
+                            put(comp, i, sc if sc is not None else 0.0)
+            if n_lp + n_hard:
+                extra['curriculum/presence_real_logprob_frac'] = [n_lp / (n_lp + n_hard)]
+
+        # bbox / kgraph: their own (already [0,1]) task rewards on the matching segment
+        for comp, sub in (('bbox', 'bbox'), ('kgraph', 'kgraph')):
+            if comp not in need:
+                continue
+            idx = [i for i in range(n) if sub in applicable_subs(i, comp)]
+            if idx:
+                kw = self._row_kwargs(kwargs, idx, n)
+                kw['reference'] = [json.dumps(sref_of[i][sub]) for i in idx]
+                res = self._sub[sub]([segs_of[i].get(sub, completions[i]) for i in idx], **kw)
+                for i, v in zip(idx, res):
+                    put(comp, i, float(v))
+
+        # token overlap with the reference answer (policy tokenizer when available)
+        if 'token_acc' in need:
+            report._get_bool_ids()
+            tok = report._tokenizer
+            enc = (lambda s: tok.encode(s, add_special_tokens=False)) if tok is not None else (lambda s: s.split())
+            for i in range(n):
+                if self._applicable('token_acc', subs_of[i][0] if subs_of[i] else '', {}, sols[i]):
+                    vals['token_acc'][i] = token_overlap(enc(completions[i] or ''), enc(str(sols[i] or '')),
+                                                         c.tok_metric, c.tok_max)
+
+        # legacy (constraint-capable) reward, only if a stage asks for it
+        if 'legacy' in need:
+            leg = self._legacy_scores(completions, **kwargs)
+            for i in range(n):
+                vals['legacy'][i] = float(leg[i])
+
+        # ---- per-row reward ----
+        out, meta = [0.0] * n, []
+        for i in range(n):
+            if valid[i]:
+                num = den = 0.0
+                for comp, w in stage['components'].items():
+                    if w > 0 and applicable_subs(i, comp):
+                        num += w * (vals[comp][i] if vals[comp][i] is not None else 0.0)
+                        den += w
+                r = num / den if den > 0 else 0.0
+                if c.apply_penalties:
+                    r *= self._penalty_mult(completions[i], subs_of[i], segs_of[i])
+                    if self._trunc_mult < 1.0 and self._trunc_applies(subs_of[i], trunc[i]):
+                        r *= self._trunc_mult
+                    r *= self._dup_mult(completions[i], subs_of[i])
+                out[i] = r
+                meta.append({'valid': True, 'stage': stage['name'], 'sft_weight': 0.0})
+            else:
+                r = vals['token_acc'][i] if stage['invalid_reward'] == 'token_acc' else 0.0
+                if c.apply_penalties and self._fmt_apply_invalid:
+                    r = (r or 0.0) * self._wrong_format_mult(completions[i], subs_of[i], segs_of[i])
+                if c.apply_penalties and self._trunc_apply_invalid and self._trunc_mult < 1.0 and \
+                        self._trunc_applies(subs_of[i], trunc[i]):
+                    r = (r or 0.0) * self._trunc_mult
+                if c.apply_penalties and self._dup is not None and self._dup['apply_to_invalid']:
+                    r = (r or 0.0) * self._dup_mult(completions[i], subs_of[i])
+                out[i] = float(r or 0.0)
+                meta.append({'valid': False, 'stage': stage['name'], 'sft_weight': stage['invalid_sft_weight']})
+        self.last_row_meta = meta
+
+        # ---- logging: fixed-meaning numbers ----
+        agg: Dict[str, List[float]] = dict(extra)
+        agg['curriculum/stage_index'] = [float(stage['index'])]
+        agg['curriculum/valid_frac'] = [float(v) for v in valid]
+        for comp in CURRICULUM_COMPONENTS:
+            vs = [vals[comp][i] for i in range(n) if vals[comp][i] is not None and (valid[i] or comp == 'token_acc')]
+            if vs:
+                agg[f'curriculum/component/{comp}'] = vs
+        for i in range(n):                                   # wrong-format rate per expected sub-task
+            for s in subs_of[i]:
+                wrong = self._format_check(s, segs_of[i].get(s, completions[i]) if len(subs_of[i]) > 1 else completions[i])
+                if wrong is not None:
+                    agg.setdefault(f'curriculum/format_wrong/{s}', []).append(float(wrong))
+        if any(t is not None for t in trunc):                # truncation rate per task (cut at max_completion_length)
+            for i, t in enumerate(tasks):
+                agg.setdefault(f'curriculum/truncated/{_norm_tag(t or "")}', []).append(float(bool(trunc[i])))
+        if self._dup is not None:                            # duplicate share per task (repeated list entries / tags)
+            for i, t in enumerate(tasks):
+                agg.setdefault(f'curriculum/dup_frac/{_norm_tag(t or "")}', []).append(duplicate_fraction(completions[i], self._dup['list_re']))
+        for i, t in enumerate(tasks):
+            key = _norm_tag(t or '')
+            agg.setdefault(f'curriculum/task_reward/{key}', []).append(out[i])
+            agg.setdefault(f"curriculum/{'valid' if valid[i] else 'invalid'}_reward", []).append(out[i])
+        for key, base in c.baseline.items():
+            tr = agg.get(f'curriculum/task_reward/{key}')
+            if tr:
+                agg[f'curriculum/delta_vs_baseline/{key}'] = [sum(tr) / len(tr) - base]
+        self._log_wandb(agg, out, kwargs)
+        if os.getenv('RADREWARD_DEBUG') == '1' and str(os.environ.get('RANK', '0')) == '0':
+            logger.info('radiology curriculum batch: ' + ' '.join(
+                f'{k.replace("curriculum/", "")}={sum(v) / len(v):.3f}' for k, v in sorted(agg.items()) if v))
+        return out
+
+    def _score_batch(self, completions, **kwargs) -> List[float]:
         n = len(completions)
         tasks = _col(kwargs, 'task', n)
         refs = _col(kwargs, 'reference', n)
@@ -1964,6 +2687,12 @@ class RadiologyRouter(ORM):
                     agg.setdefault('format/cls_tokens_notag', []).append(float(notag))
                     if notag and self._notag_mult < 1.0:
                         out[i] *= self._notag_mult
+                if subs_of[i]:                                    # wrong-format penalty (e.g. bbox list for cls_json)
+                    wrong = self._format_check(subs_of[i][0], completions[i])
+                    if wrong is not None:
+                        agg.setdefault(f'format/wrong_{subs_of[i][0]}', []).append(float(wrong))
+                        if wrong and self._fmt_mult < 1.0:
+                            out[i] *= self._fmt_mult
             _grab(key, self._sub[key])                            # whole-batch components for this route
 
         for i in compound:
@@ -1984,6 +2713,11 @@ class RadiologyRouter(ORM):
                     agg.setdefault('format/cls_tokens_notag', []).append(float(notag))
                     if notag and self._notag_mult < 1.0:
                         s *= self._notag_mult
+                wrong = self._format_check(t, seg_text)           # compound: penalise only the wrong part
+                if wrong is not None:
+                    agg.setdefault(f'format/wrong_{t}', []).append(float(wrong))
+                    if wrong and self._fmt_mult_compound < 1.0:
+                        s *= self._fmt_mult_compound
                 scores.append(s)
                 _grab(t, self._sub[self._route(t)])               # this row's components, keyed by subtask
             out[i] = self._aggregate(scores)

@@ -99,7 +99,7 @@ class QwenVLVideoAdapter:
             return False
         return bool(getattr(cfg, 'window_size', None)) or bool(getattr(cfg, 'fullatt_block_indexes', None))
 
-    def __call__(self, encoder, vols, max_tokens, grid=None, pool=True, variable=False):
+    def __call__(self, encoder, vols, max_tokens, grid=None, pool=True, variable=False, encoder_kwargs=None):
         # BATCHED by default for windowless towers (Qwen3-VL / Qwen3.5): concat every volume's patches into
         # ONE forward with a multi-row grid_thw. The tower builds cu_seqlens from grid_thw so attention is
         # block-diagonal per volume, and position ids reset per media -- so the output equals encoding each
@@ -111,9 +111,12 @@ class QwenVLVideoAdapter:
         # variable=True -> NO pooling/stacking: concat each volume's native (variable) token count
         #                  -> (sum_i M_i, out_dim). Requires equal-M only when stacking, so variable is safe
         #                  with differently-sized volumes (the variable-resolution CT path).
+        # encoder_kwargs (PS3 only): extra tower kwargs for ONE batched forward -- precomputed position_ids /
+        # bilinear_* for the concatenated sequence and the ps3_capture / ps3_inject contexts. None -> unchanged.
         from .backbone import pool_tokens_to
         enc = next(encoder.parameters())
         enc_dtype, enc_device = enc.dtype, enc.device
+        ek = encoder_kwargs or {}
 
         if len(vols) > 1 and not self._tower_has_window_attention(encoder):
             patches, grids = [], []
@@ -122,15 +125,18 @@ class QwenVLVideoAdapter:
                 patches.append(p)
                 grids.append(g)
             grid_thw = torch.cat(grids, dim=0)  # (n_vol, 3): one row per volume -> cu_seqlens isolates each
-            tokens = self._tower_tokens(encoder(torch.cat(patches, dim=0).to(enc_dtype), grid_thw=grid_thw))
+            tokens = self._tower_tokens(encoder(torch.cat(patches, dim=0).to(enc_dtype), grid_thw=grid_thw, **ek))
             m2 = self.merge_size**2
             counts = [int(g[0, 0] * g[0, 1] * g[0, 2]) // m2 for g in grids]  # merged tokens per volume
             per_vol = list(torch.split(tokens, counts, dim=0))
         else:
+            if ek and len(vols) > 1:
+                raise ValueError('QwenVLVideoAdapter: encoder_kwargs describe ONE batched sequence; a windowed '
+                                 'tower encodes volumes one by one (PS3 needs a windowless Qwen3-VL/3.5 tower).')
             per_vol = []
             for v in vols:  # (T, C, H, W)
                 patches, grid_thw = self._patchify(v.to(enc_device))
-                per_vol.append(self._tower_tokens(encoder(patches.to(enc_dtype), grid_thw=grid_thw)))
+                per_vol.append(self._tower_tokens(encoder(patches.to(enc_dtype), grid_thw=grid_thw, **ek)))
 
         if variable:
             return torch.cat(per_vol, dim=0)  # (sum_i M_i, out_dim) -- native per-volume counts, no pooling

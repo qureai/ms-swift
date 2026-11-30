@@ -53,9 +53,59 @@ class ProgressCallbackNew(ProgressCallback):
         if not is_pai_training_job() and state.is_world_process_zero:
             jsonl_path = os.path.join(args.output_dir, 'logging.jsonl')
             append_to_jsonl(jsonl_path, logs)
+            self._tb_extras(args, state, logs)
         super().on_log(args, state, control, logs, **kwargs)
         if state.is_world_process_zero and self.training_bar is not None:
             self.training_bar.refresh()
+
+
+    # add_train_message runs AFTER HF's TensorBoardCallback has written this log dict, so the numeric fields it adds
+    # (memory(GiB), train_speed(s/it)) would reach logging.jsonl but never TensorBoard. Write them here with the
+    # same `rewrite_logs` naming (train/<key>) and step, into the same logging_dir (TensorBoard merges event files).
+    _TB_EXTRA_KEYS = ('memory(GiB)', 'train_speed(s/it)')
+
+    def _tb_extras(self, args, state, logs):
+        report_to = args.report_to if isinstance(args.report_to, (list, tuple)) else [args.report_to]
+        if 'tensorboard' not in (report_to or []) and 'all' not in (report_to or []):
+            return
+        # training-step rows only: eval rows and the end-of-train summary row carry their own speed/memory at the
+        # SAME step, which would overwrite the training value under the same train/<key> tag
+        if any(k.startswith('eval_') for k in logs) or 'train_runtime' in logs:
+            return
+        try:
+            if getattr(self, '_tb_writer', None) is None:
+                from torch.utils.tensorboard import SummaryWriter
+                self._tb_writer = SummaryWriter(log_dir=self._tb_dir(args))
+            wrote = False
+            for k in self._TB_EXTRA_KEYS:
+                v = logs.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    self._tb_writer.add_scalar(f'train/{k}', v, state.global_step)
+                    wrote = True
+            if wrote:
+                self._tb_writer.flush()
+        except Exception as e:  # noqa: BLE001 -- monitoring must never break training
+            logger.warning(f'tensorboard extras logging failed: {e}')
+
+    def _tb_dir(self, args):
+        """The directory HF's TensorBoardCallback writes to: $TENSORBOARD_LOGGING_DIR, else the newest
+        <output_dir>/runs/<datetime>_<host> it created at train begin (fallback: a fresh one of that form)."""
+        env = os.getenv('TENSORBOARD_LOGGING_DIR')
+        if env:
+            return os.path.expanduser(env)
+        import glob
+        cands = [d for d in glob.glob(os.path.join(args.output_dir, 'runs', '*')) if os.path.isdir(d)
+                 and os.path.getmtime(d) >= getattr(self, 'start_time', 0) - 600]
+        if cands:
+            return max(cands, key=os.path.getmtime)
+        from transformers.integrations.integration_utils import default_logdir
+        return os.path.join(args.output_dir, default_logdir())
+
+    def on_train_end(self, args, state, control, **kwargs):
+        if getattr(self, '_tb_writer', None) is not None:
+            self._tb_writer.close()
+            self._tb_writer = None
+        return super().on_train_end(args, state, control, **kwargs)
 
 
 class DefaultFlowCallbackNew(DefaultFlowCallback):

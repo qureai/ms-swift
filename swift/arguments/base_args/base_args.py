@@ -378,8 +378,38 @@ class BaseArguments(GenerationArguments, QuantizeArguments, DataArguments, Templ
         # non-slowfast checkpoints (slowfast_enabled falsy -> nothing changes).
         if saved.get('slowfast_enabled'):
             self.vision_3d_slowfast = True
-            if saved.get('fast_grid'):
+            if getattr(self, 'vision_3d_fast_grid_override', None):     # D2: explicit override beats the saved grid
+                self.vision_3d_fast_grid = self.vision_3d_fast_grid_override
+            elif saved.get('fast_grid'):
                 self.vision_3d_fast_grid = saved['fast_grid']
+        # GROUNDING_3D.md: a checkpoint trained with these restores them for the TEMPLATE (grid emission, resize
+        # policy, native-HU/box loading). Flags passed ON always win; absent keys (old checkpoints) change nothing.
+        if saved.get('fast_rope_3d'):
+            self.vision_3d_fast_rope_3d = True
+        if not getattr(self, 'ct_inplane_tokens', None) and saved.get('ct_inplane_tokens'):
+            self.ct_inplane_tokens = saved['ct_inplane_tokens']
+        # 19-Nov re-patched encoder: the template must patchify / size volumes with the checkpoint's geometry.
+        for arg, key in (('vision_3d_patch_size_override', 'patch_size'),
+                         ('vision_3d_temporal_patch_size_override', 'temporal_patch_size'),
+                         ('vision_3d_merge_size_override', 'merge_size')):
+            if not getattr(self, arg, None) and saved.get(key):
+                setattr(self, arg, int(saved[key]))
+        if saved.get('ps3') and not getattr(self, 'vision_3d_ps3', False):
+            self.vision_3d_ps3 = True
+            self._ps3_from_saved = True          # attach then rebuilds PS3 from the SAVED k/crop/zoom/layers
+        if (saved.get('ps3') or {}).get('inline') and getattr(self, 'vision_3d_ps3_inline', None) is None:
+            self.vision_3d_ps3_inline = True     # PS3 inline crops: the template must expand <video> to match
+        if getattr(self, '_ps3_from_saved', False) and saved.get('ps3'):
+            p = saved['ps3']                     # the template sizes inline crop tokens from these
+            self.vision_3d_ps3_k = int(p.get('k', self.vision_3d_ps3_k))
+            if p.get('crop'):
+                self.vision_3d_ps3_crop = ','.join(str(int(x)) for x in p['crop'])
+            self.vision_3d_ps3_zoom = float(p.get('zoom', self.vision_3d_ps3_zoom))
+        if not getattr(self, 'vision_3d_crossattn_gate_mode', None) and saved.get('crossattn_gate_mode'):
+            self.vision_3d_crossattn_gate_mode = saved['crossattn_gate_mode']
+        if saved.get('box_head') and not getattr(self, 'vision_3d_box_head', False):
+            self.vision_3d_box_head = True
+            self._box_head_from_saved = True     # attach then rebuilds the head from the SAVED dim/heads
         # CT data args -- needed so the template loads volumes with the SAME channel count / resolution
         # the encoder was trained on (a mismatch would break the patch-embed / masked_scatter shapes).
         if not getattr(self, 'ct_windows', None) and saved.get('ct_windows'):

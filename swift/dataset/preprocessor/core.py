@@ -34,6 +34,10 @@ class RowPreprocessor:
                                 'margin',
                                 'teacher_prompt',
                                 'chat_template_kwargs',
+                                # CT fork: every finding box of the scan, [[z0,z1,x0,y0,x1,y1], ...] 0-1000, for PS3
+                                # crop selection / selector supervision only (never shown to the model). Reaches the
+                                # template as `inputs.extra_kwargs['ps3_boxes']` (volume_mixin._load_ct_inputs).
+                                'ps3_boxes',
                             ]
 
     def __init__(self,

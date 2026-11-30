@@ -159,6 +159,11 @@ class TemplateArguments:
     #   'standardize' -> per-channel zero-mean/unit-std, matching what the pretrained vision tower expects
     #                    (fixes the bias-dominated, input-independent patch-embed -> required for grounding).
     ct_normalize: Literal['none', 'standardize'] = 'none'
+    # ct_inplane_tokens (D1, GROUNDING_3D.md): variable-resolution resize policy. None (default) -> isotropic
+    #   shrink of all axes to fit vision_3d_max_tokens (current behaviour). N -> in-plane first: the longer
+    #   in-plane side keeps up to N merged tokens (N*32 px at patch 16, merge 2; never upsampled), z gets the
+    #   rest of the budget. e.g. 16 -> 512 px in-plane, 46 slabs at 12k tokens.
+    ct_inplane_tokens: Optional[int] = None
 
     def __post_init__(self):
         if getattr(self, 'model_meta', None) is not None:
@@ -181,6 +186,19 @@ class TemplateArguments:
         from swift.utils.ct_windowing import num_ct_channels
         self.ct_num_channels = num_ct_channels(self.ct_windows, self.ct_window_base)
 
+    def _ps3_inline_layout(self, patch=None, tps=None, merge=None):
+        """'K,t,h,w' crop-token lattice of PS3 inline crops for the template (None when off); must equal
+        Vision3DBackbone.ps3_inline_layout (same k/crop/zoom and encoder geometry)."""
+        if not (getattr(self, 'vision_3d_ps3', False) and getattr(self, 'vision_3d_ps3_inline', None)):
+            return None
+        if not (patch and tps and merge):
+            patch, tps, merge = self._vision_3d_geometry()
+        crop = [int(x) for x in str(getattr(self, 'vision_3d_ps3_crop', '16,96,96')).split(',')]
+        zoom = float(getattr(self, 'vision_3d_ps3_zoom', 2.0))
+        k = int(getattr(self, 'vision_3d_ps3_k', 8))
+        u = int(patch) * int(merge)
+        return f'{k},{crop[0] // int(tps)},{int(round(crop[1] * zoom)) // u},{int(round(crop[2] * zoom)) // u}'
+
     def _vision_3d_geometry(self):
         """(patch_size, temporal_patch_size, merge_size) of the 3D encoder (`--vision_3d_model`), read from
         ITS OWN config -- so variable-resolution CT works with ANY Qwen vision tower, not only one that
@@ -197,6 +215,11 @@ class TemplateArguments:
             p = getattr(vc, 'patch_size', None)
             tps = getattr(vc, 'temporal_patch_size', None)
             m = getattr(vc, 'spatial_merge_size', None) or getattr(vc, 'merge_size', None)
+            # 19-Nov re-patched encoder: the override args (or a reloaded checkpoint's saved geometry, restored
+            # into them by _recover_vision_3d_args) win over the source tower's own config.
+            p = getattr(self, 'vision_3d_patch_size_override', None) or p
+            tps = getattr(self, 'vision_3d_temporal_patch_size_override', None) or tps
+            m = getattr(self, 'vision_3d_merge_size_override', None) or m
             return (int(p) if p else None, int(tps) if tps else None, int(m) if m else None)
         except Exception as e:  # noqa
             from swift.utils import get_logger
@@ -247,7 +270,14 @@ class TemplateArguments:
             'vision_3d_max_tokens': getattr(self, 'vision_3d_max_tokens', None),
             # slow-fast: <video> expands to fast_count (=prod(fast_grid)) instead of the native token count
             'vision_3d_slowfast': getattr(self, 'vision_3d_slowfast', False),
-            'vision_3d_fast_grid': getattr(self, 'vision_3d_fast_grid', '4,8,8'),
+            'vision_3d_fast_grid': (getattr(self, 'vision_3d_fast_grid_override', None)
+                                    or getattr(self, 'vision_3d_fast_grid', '4,8,8')),
+            # GROUNDING_3D.md: B1 grid emission, D1 resize policy, D3 native-HU + GT-box loading
+            'vision_3d_fast_rope_3d': getattr(self, 'vision_3d_fast_rope_3d', False),
+            'ct_inplane_tokens': self.ct_inplane_tokens,
+            'vision_3d_ps3': getattr(self, 'vision_3d_ps3', False),
+            'vision_3d_ps3_exclude_channels': getattr(self, 'vision_3d_ps3_exclude_channels', 'anat_loc'),
+            'vision_3d_ps3_inline_layout': self._ps3_inline_layout(v3d_patch, v3d_tps, v3d_merge),
             # 3D-encoder patch geometry (from --vision_3d_model's config) for variable-resolution CT
             'vision_3d_patch_size': v3d_patch,
             'vision_3d_temporal_patch_size': v3d_tps,

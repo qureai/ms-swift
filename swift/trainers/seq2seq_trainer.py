@@ -65,6 +65,48 @@ class _ViTWarmupFreezeCallback(TrainerCallback):
             self._done = True
 
 
+class _LowerEncoderFreezeCallback(TrainerCallback):
+    """26-Nov speed recipe: after `after_steps` optimizer steps, freeze the LOWER part of the 3D encoder -- patch embed,
+    learned position embedding and blocks[0:n_blocks] (incl. their STA modules) -- so the backward stops at block
+    n_blocks (measured -33% step time at n_blocks=12, 1x L40S). pos_embed MUST be included: while it is trainable the
+    gradient still flows back through every frozen block. Same mechanism as _ViTWarmupFreezeCallback (requires_grad
+    toggled after the optimizer is built; params stay in their groups, grads None -> no update). Resume-safe: if the
+    run (re)starts past `after_steps`, the freeze is applied at train begin."""
+
+    def __init__(self, model, n_blocks: int, after_steps: int):
+        self.n_blocks = int(n_blocks)
+        self.after_steps = int(after_steps)
+        self._model = model
+        self._done = False
+
+    def _params(self):
+        import re
+        pat = re.compile(r'visual_3d\.encoder\.(?:patch_embed\.|pos_embed\.|blocks\.(\d+)\.)')
+        for n, p in self._model.named_parameters():
+            m = pat.search(n)
+            if m and (m.group(1) is None or int(m.group(1)) < self.n_blocks):
+                yield n, p
+
+    def _freeze(self, step):
+        n_t = n_e = 0
+        for _n, p in self._params():
+            if p.requires_grad:
+                p.requires_grad_(False)
+                n_t += 1
+                n_e += p.numel()
+        self._done = True
+        get_logger().info(f'vision_3d: LOWER-ENCODER FREEZE at step {step} -> patch_embed + pos_embed + blocks[0:'
+                          f'{self.n_blocks}] frozen ({n_t} tensors, {n_e / 1e6:.1f}M params).')
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        if not self._done and state.global_step >= self.after_steps:
+            self._freeze(state.global_step)
+
+    def on_step_end(self, args, state, control, **kwargs):
+        if not self._done and state.global_step >= self.after_steps:
+            self._freeze(state.global_step)
+
+
 class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
     args: Seq2SeqTrainingArguments
 
@@ -107,10 +149,25 @@ class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
         if self._cls_auc_enabled and _tags and os.path.isfile(_tags):
             with open(_tags) as _f:
                 self._cls_auc_tag_names = [ln.strip() for ln in _f if ln.strip()]
+        # Distance-aware coordinate loss on the LM's bbox_3d digit tokens (--coord_dist_loss_lambda; 0 = off).
+        self._coord_lambda = float(getattr(self.args, 'coord_dist_loss_lambda', 0.0) or 0.0)
+        self._coord_box_lambda = float(getattr(self.args, 'coord_box_loss_lambda', 0.0) or 0.0)
+        self._coord_box_mode = str(getattr(self.args, 'coord_box_loss', 'dice') or 'dice').lower()
+        if self._coord_box_mode not in ('dice', 'giou'):
+            raise ValueError(f"--coord_box_loss must be 'dice' or 'giou', got {self._coord_box_mode!r}")
+        self._coord_channels = {x.strip() for x in str(getattr(self.args, 'coord_dist_loss_channels', '') or '')
+                                .split(',') if x.strip()}
+        self._coord_setup_done = False
+        self._coord_now = False
         # ViT warmup-freeze recipe: freeze pretrained encoder blocks for the first N steps.
         _fz = int(getattr(self.args, 'vision_3d_vit_freeze_steps', 0) or 0)
         if _fz > 0:
             self.add_callback(_ViTWarmupFreezeCallback(self.model, _fz))
+        # 26-Nov: freeze the lower 3D encoder after N steps (off unless vision_3d_freeze_lower_blocks > 0).
+        _lb = int(getattr(self.args, 'vision_3d_freeze_lower_blocks', 0) or 0)
+        if _lb > 0:
+            self.add_callback(_LowerEncoderFreezeCallback(
+                self.model, _lb, int(getattr(self.args, 'vision_3d_freeze_lower_after_steps', 0) or 0)))
 
     def _maybe_setup_presence_weighting(self):
         """Lazy, once: resolve the `true`/`false` value-token ids (from the LIVE tokenizer, no hardcoding),
@@ -183,6 +240,77 @@ class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
         if denom is None:
             denom = (labels != -100).sum()
         return ((w - 1.0) * ce).sum() / denom
+
+    def _add_coord_dist_loss(self, loss, labels, channels, num_items_in_batch, mode):
+        """--coord_dist_loss_lambda: distance-aware loss on the LM's bbox_3d digit tokens (swift/utils/coord_loss).
+        Hidden = captured final hidden state aligned to `labels`; h[j-1] predicts labels[j]. Added to the loss in
+        training (normalised like the LM loss); logged as coord_dist_loss / coord_mae_tf in train and eval."""
+        from swift.utils.coord_loss import coord_box_terms, coord_digit_targets, coord_dist_terms, digit_token_ids
+        if not self._coord_setup_done:
+            self._coord_setup_done = True
+            tok = getattr(self.template, 'tokenizer', None) or getattr(self, 'processing_class', None)
+            self._coord_digit_ids = digit_token_ids(tok)
+            self._coord_id2str_cache = {}
+
+            def _id2str(t, _tok=tok, _c=self._coord_id2str_cache):
+                s = _c.get(t)
+                if s is None:
+                    s = _c[t] = _tok.decode([t])
+                return s
+            self._coord_id2str = _id2str
+            self._coord_lm_head = self.template.get_base_model(self.model).get_output_embeddings()
+            logger.info(f'coord_dist_loss ON: lambda={self._coord_lambda} box loss={self._coord_box_mode} '
+                        f'lambda={self._coord_box_lambda} digit ids={self._coord_digit_ids} '
+                        f'channels={sorted(self._coord_channels) or "all"}')
+        h = self._final_hidden(labels)
+        if h is None:
+            return loss
+        rows, tg, pl, nb, bx, sl = [], [], [], [], [], []
+        n_off = b_off = 0
+        for b in range(labels.shape[0]):
+            if self._coord_channels and (channels is None or b >= len(channels)
+                                         or channels[b] not in self._coord_channels):
+                continue
+            tgts = coord_digit_targets(labels[b].tolist(), self._coord_id2str, self._coord_digit_ids, with_box=True)
+            for j, d, place, n, box_i, slot in tgts:
+                rows.append((b, j - 1)); tg.append(d); pl.append(place); nb.append(n + n_off)
+                bx.append(box_i + b_off); sl.append(slot if j >= 1 else -1)
+            n_off += (max(t[3] for t in tgts) + 1) if tgts else 0
+            b_off += (max(t[4] for t in tgts) + 1) if tgts else 0
+        keep = [i for i, r in enumerate(rows) if r[1] >= 0]
+        rows, tg, pl, nb, bx, sl = ([x[i] for i in keep] for x in (rows, tg, pl, nb, bx, sl))
+        if not rows:
+            return loss
+        dev = h.device
+        bi = torch.tensor([r[0] for r in rows], device=dev)
+        ji = torch.tensor([r[1] for r in rows], device=dev)
+        w = self._coord_lm_head.weight[self._coord_digit_ids]
+        bias = getattr(self._coord_lm_head, 'bias', None)
+        out = coord_dist_terms(h[bi, ji], w, torch.tensor(tg, device=dev), torch.tensor(pl, device=dev),
+                               torch.tensor(nb, device=dev), None if bias is None else bias[self._coord_digit_ids])
+        denom = num_items_in_batch if num_items_in_batch is not None else (labels != -100).sum()
+        term = out['sum'] / denom
+        if getattr(self.args, 'average_tokens_across_devices', False) and self.model_accepts_loss_kwargs \
+                and num_items_in_batch is not None:
+            term = term * self.accelerator.num_processes          # same scaling as the LM loss
+        metrics = self.custom_metrics[mode]
+        metrics['coord_dist_loss'].update(term.detach())
+        metrics['coord_mae_tf'].update(out['mae'])
+        if self.model.training and self._coord_lambda > 0:
+            loss = loss + self._coord_lambda * term.to(loss.device)
+        bo = coord_box_terms(out['p'], torch.tensor(tg, device=dev), torch.tensor(pl, device=dev),
+                             torch.tensor(nb, device=dev), torch.tensor(bx, device=dev), torch.tensor(sl, device=dev),
+                             self._coord_box_mode)
+        if bo['n_boxes']:
+            bterm = bo['sum'] / denom
+            if getattr(self.args, 'average_tokens_across_devices', False) and self.model_accepts_loss_kwargs \
+                    and num_items_in_batch is not None:
+                bterm = bterm * self.accelerator.num_processes
+            metrics['coord_box_loss'].update(bterm.detach())
+            metrics[f'coord_box_{self._coord_box_mode}_tf'].update(bo['overlap'])
+            if self.model.training and self._coord_box_lambda > 0:
+                loss = loss + self._coord_box_lambda * bterm.to(loss.device)
+        return loss
 
     def _setup_hidden_capture(self, model):
         """Register (once) a forward hook on the LAST decoder layer to capture its output, and resolve the
@@ -495,6 +623,29 @@ class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
         labels_list = pad_sequence(labels_list, batch_first=True, padding_value=0)
         return None, response_list, labels_list
 
+    def _needs_aligned_labels(self) -> bool:
+        """True when a loss / metric reads the captured final hidden state and needs `labels` to stay a contiguous
+        last-N slice of the sequence (coordinate losses, presence CE, per-channel logging, train acc, eval AUC)."""
+        return bool(getattr(self, '_coord_lambda', 0.0) > 0 or getattr(self, '_coord_box_lambda', 0.0) > 0
+                    or getattr(self, '_presence_enabled', False) or getattr(self, '_ch_enabled', False)
+                    or getattr(self, '_cls_auc_enabled', False) or getattr(self, '_train_acc_enabled', False))
+
+    def prepare_logits_to_keep(self, inputs):
+        """19-Nov: with per-device batch 1, swift compacts labels to the scattered response tokens and makes
+        logits_to_keep a MASK -> every hidden-state-aligned term (coord distance / GIoU, presence CE, channel
+        logging, train acc, eval AUC) was SKIPPED (`_aligned` False). When any of them is on, use the batch>1
+        contiguous path instead: keep the last N positions from the first supervised token (N int). Memory cost
+        is only the non-supervised positions between turns (none for single-answer rows)."""
+        labels = inputs['labels']
+        if labels.shape[0] != 1 or not self._needs_aligned_labels() or self.template.sequence_parallel_size > 1:
+            return super().prepare_logits_to_keep(inputs)
+        loss_scale = inputs.get('loss_scale')
+        logits_to_keep = labels.shape[-1] - int((labels != -100).int().argmax(-1).min().item()) + 1
+        inputs['labels'] = labels[:, -logits_to_keep:]
+        if loss_scale is not None:
+            inputs['loss_scale'] = loss_scale[:, -logits_to_keep:]
+        inputs['logits_to_keep'] = logits_to_keep
+
     def _prepare_inputs(self, inputs):
         args = self.args
         inputs = super()._prepare_inputs(inputs)
@@ -527,6 +678,9 @@ class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
         if text_position_ids is None:
             text_position_ids = inputs.get('position_ids')
         channels = inputs.pop('channel', None)
+        _diag = self._grad_diag_active()
+        if _diag:   # CT_GRAD_DIAG: every finding box of each volume (0-1), to see where the box head's boxes land
+            self._diag_ps3_boxes = [None if x is None else x.detach().float().cpu() for x in (inputs.get('ps3_boxes') or [])]
 
         if (self.label_smoother is not None or compute_loss_func is not None or loss_scale is not None
                 or self.args.enable_dft_loss or self.args.enable_channel_loss
@@ -560,7 +714,15 @@ class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
             (self.state.global_step + 1) % max(self.args.logging_steps, 1) == 0)
         # Capture the final hidden state via a decoder-layer hook (NOT output_hidden_states, which forces
         # Liger to materialise full-vocab logits -> OOM on long sequences). The hook stores it only this step.
-        self._capture_on = bool(self._ch_log_now or self._presence_now or self._cls_auc_now or self._train_acc_now)
+        # distance-aware coordinate loss: training (added to the loss) and eval (logged only), when aligned.
+        _coord_on = self._coord_lambda > 0 or self._coord_box_lambda > 0
+        self._coord_now = _coord_on and _aligned
+        if _coord_on and not _aligned and self.model.training:
+            logger.warning_once('coord_dist_loss is SKIPPED on this training batch: labels are not aligned with the '
+                                'captured hidden state (padding_free / sequence parallel; per-device batch size 1 is '
+                                'handled since 19-Nov by the contiguous logits_to_keep path).')
+        self._capture_on = bool(self._ch_log_now or self._presence_now or self._cls_auc_now or self._train_acc_now
+                                or self._coord_now)
         if self._capture_on:
             self._setup_hidden_capture(model)
         # EVAL with Liger: Liger only fuses the CE during training (skip_logits defaults to self.training), so
@@ -569,6 +731,7 @@ class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
         if not self.model.training and getattr(self.args, 'use_liger_kernel', False) \
                 and not getattr(self.args, 'predict_with_generate', False):
             inputs['skip_logits'] = True
+        self._setup_ground_attn(model)                     # once; before the forward (the template arms the capture)
         outputs = model(**inputs)
         mode = 'train' if self.model.training else 'eval'
         if getattr(outputs, 'aux_loss', None) is not None:
@@ -681,6 +844,25 @@ class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
             self._cls_auc_accumulate(outputs, labels, channels)
         if getattr(self, '_train_acc_now', False) and labels is not None and outputs.logits is None:
             self._log_train_token_acc(outputs, labels, mode)
+        # PS3 (D3) selection-head focal loss, stashed on the backbone by its forward (None when PS3 is off).
+        # Always added in training (a 0-valued term on batches without finding boxes keeps the head in the graph).
+        _terms, _prev = {}, loss
+        loss = self._add_ps3_selection_loss(model, loss, mode)
+        if _diag:
+            _terms['lm'], _terms['ps3_sel'], _prev = _prev, loss - _prev, loss
+        # Box head (--vision_3d_box_head): L1 + GIoU + attention-on-box loss from the LLM queries at each
+        # `"bbox_3d": [` (stashed by the template, hidden captured by a hook). No-op when the head is off.
+        loss = self._add_box_head_loss(model, loss, mode, channels)
+        if _diag:
+            _terms['box_head'], _prev = loss - _prev, loss
+        loss = self._add_ground_attn_loss(model, loss, mode, channels)
+        if _diag:
+            _terms['ground_attn'], _prev = loss - _prev, loss
+        if getattr(self, '_coord_now', False) and labels is not None:
+            loss = self._add_coord_dist_loss(loss, labels, channels, num_items_in_batch, mode)
+        if _diag:
+            _terms['coord_dist+box'], _prev = loss - _prev, loss
+        self._log_crossattn_scale(model, mode)
         if getattr(self, '_presence_now', False) and labels is not None:
             extra = self._presence_weight_extra_loss(outputs, labels, channels, num_items_in_batch)
             if extra is not None:
@@ -751,8 +933,236 @@ class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
                         loss = loss + self._proj_fast_wd * l2.to(loss.device)
                 bb._rankreg_fast_feats = None
                 bb._rankreg_feats = None
+        if _diag:
+            _terms['regularisers'] = loss - _prev
+            self._grad_diag(model, _terms, channels)
         return (loss, outputs) if return_outputs else loss
+
+    # ---- CT_GRAD_DIAG=<n micro-batches>: per-loss-term gradient norms by module + box-head landing (diagnostic) ----
+    def _grad_diag_active(self) -> bool:
+        n = int(os.environ.get('CT_GRAD_DIAG', '0') or 0)
+        if n <= 0 or not self.model.training:
+            return False
+        self._diag_count = getattr(self, '_diag_count', 0)
+        return self._diag_count < n
+
+    @staticmethod
+    def _diag_group(name: str) -> str:
+        n = name.replace('module.', '').replace('base_model.model.', '')
+        if 'visual_3d' in n:
+            for key, g in (('box_head', 'v3d.box_head'), ('ps3_sel_head', 'v3d.ps3_sel_head'), ('proj_crop', 'v3d.proj_crop'),
+                           ('proj_fast', 'v3d.proj_fast'), ('crossattn', 'v3d.crossattn'), ('encoder', 'v3d.encoder'),
+                           ('proj', 'v3d.proj')):
+                if key in n:
+                    return g
+            return 'v3d.other'
+        if 'lm_head' in n or 'embed_tokens' in n:
+            return 'llm.embed/lm_head'
+        return 'llm.layers'
+
+    def _grad_diag(self, model, terms, channels):
+        """Gradient of EACH loss term separately (autograd.grad, graph kept for the real backward) -> L2 norm per
+        parameter group, written as one JSON line per micro-batch to <output_dir>/grad_diag_rank<r>.jsonl. Also, for
+        every box-head query: IoU of the predicted box with its target and with the best OTHER finding box of the
+        same volume (ps3_boxes) -> 'target' / 'other finding' / 'nothing'."""
+        import json as _json
+        self._diag_count += 1
+        named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+        groups = [self._diag_group(n) for n, _ in named]
+        params = [p for _, p in named]
+        rec = {'step': int(self.state.global_step), 'micro': self._diag_count,
+               'channels': list(channels) if channels is not None else None, 'terms': {}}
+        for k, t in terms.items():
+            if not torch.is_tensor(t) or not t.requires_grad:
+                rec['terms'][k] = {'value': float(t) if torch.is_tensor(t) else None, 'grad': None}
+                continue
+            gs = torch.autograd.grad(t, params, retain_graph=True, allow_unused=True)
+            sq = {}
+            for g, grp in zip(gs, groups):
+                if g is not None:
+                    sq[grp] = sq.get(grp, 0.0) + float(g.detach().float().pow(2).sum())
+            rec['terms'][k] = {'value': float(t.detach()), 'grad': {gk: v ** 0.5 for gk, v in sq.items()},
+                               'grad_total': sum(sq.values()) ** 0.5}
+            del gs
+        # box head landing
+        base = model
+        for _ in range(4):
+            if hasattr(base, 'visual_3d'):
+                break
+            base = getattr(base, 'module', base)
+        bb = getattr(base, 'visual_3d', None)
+        land = []
+        for b, pred, tgt in (getattr(bb, '_diag_bh', None) or []):
+            allb = (self._diag_ps3_boxes[b] if b < len(self._diag_ps3_boxes) else None)
+            for q in range(pred.shape[0]):
+                iou_t = float(self._iou(pred[q], tgt[q]))
+                others = [] if allb is None else [x for x in allb if float(self._iou(x, tgt[q])) < 0.9]
+                iou_o = max([float(self._iou(pred[q], x)) for x in others], default=0.0)
+                land.append({'b': b, 'ch': channels[b] if channels is not None and b < len(channels) else None,
+                             'iou_target': iou_t, 'iou_best_other': iou_o, 'n_findings': 0 if allb is None else len(allb),
+                             'pred': [round(v, 4) for v in pred[q].tolist()], 'tgt': [round(v, 4) for v in tgt[q].tolist()]})
+        if bb is not None:
+            bb._diag_bh = None
+        rec['box_head'] = land
+        rank = int(os.environ.get('RANK', '0') or 0)
+        with open(os.path.join(self.args.output_dir, f'grad_diag_rank{rank}.jsonl'), 'a') as f:
+            f.write(_json.dumps(rec) + '\n')
+
+    @staticmethod
+    def _iou(a, b):
+        v = va = vb = 1.0
+        for i, j in ((0, 1), (2, 4), (3, 5)):
+            v *= max(0.0, min(float(a[j]), float(b[j])) - max(float(a[i]), float(b[i])))
+            va *= max(float(a[j] - a[i]), 1e-9); vb *= max(float(b[j] - b[i]), 1e-9)
+        return v / (va + vb - v + 1e-12)
+
+    def _add_ps3_selection_loss(self, model, loss, mode):
+        base = model
+        for _ in range(4):
+            if hasattr(base, 'visual_3d'):
+                break
+            base = getattr(base, 'module', base)
+        bb = getattr(base, 'visual_3d', None)
+        sel = getattr(bb, '_ps3_sel_loss', None) if bb is not None else None
+        if sel is None:
+            return loss
+        lam = float(getattr(self.args, 'vision_3d_ps3_sel_lambda', 1.0) or 0.0)
+        if self.model.training and lam > 0:
+            loss = loss + lam * sel.to(loss.device)
+        self.custom_metrics[mode]['ps3_sel_loss'].update(sel.detach())
+        rec = (bb._ps3_metrics or {}).get('sel_recall')
+        if rec is not None:
+            self.custom_metrics[mode]['ps3_sel_recall'].update(torch.tensor(float(rec)))
+        bb._ps3_sel_loss = None
+        return loss
+
+    def _add_box_head_loss(self, model, loss, mode, channels=None):
+        base = model
+        for _ in range(4):
+            if hasattr(base, 'visual_3d'):
+                break
+            base = getattr(base, 'module', base)
+        bb = getattr(base, 'visual_3d', None)
+        if bb is None or getattr(bb, 'box_head', None) is None:
+            return loss
+        excl = {x.strip() for x in str(getattr(self.args, 'vision_3d_box_head_exclude_channels', '') or '').split(',')
+                if x.strip()}
+        skip = {i for i, c in enumerate(channels or []) if c in excl} if excl else set()
+        bl, m = bb.box_head_loss(float(getattr(self.args, 'vision_3d_box_head_attn_lambda', 1.0)), skip,
+                                 str(getattr(self.args, 'vision_3d_box_head_match', 'order') or 'order'))
+        lam = float(getattr(self.args, 'vision_3d_box_head_lambda', 1.0) or 0.0)
+        if bl is not None and self.model.training and lam > 0:
+            loss = loss + lam * bl.to(loss.device)
+        if m:
+            metrics = self.custom_metrics[mode]
+            metrics['box_head_loss'].update(bl.detach())
+            metrics['box_head_iou'].update(m['iou'])
+            metrics['box_head_attn_in'].update(m['attn_in'])
+            metrics['box_head_centre_err'].update(m['centre_err'])
+            # Per dataset channel (the pooled IoU is dominated by the large, easy anatomy boxes): mean over that
+            # channel's boxes. Keys are synced across ranks; a window with no boxes of a channel logs 0.
+            for b, ms in (m.get('per_sample') or {}).items():
+                ch = channels[b] if channels is not None and b < len(channels) else None
+                if ch is not None:
+                    metrics[f'box_iou/{ch}'].update(ms['iou'])
+                    metrics[f'box_attn_in/{ch}'].update(ms['attn_in'])
+        return loss
+
+    def _ground_attn_backbone(self, model):
+        base = model
+        for _ in range(4):
+            if hasattr(base, 'visual_3d'):
+                break
+            base = getattr(base, 'module', base)
+        return base, getattr(base, 'visual_3d', None)
+
+    def _setup_ground_attn(self, model):
+        """Once: install the post-RoPE q/k capture on the LLM and hand the config to the backbone (the template reads
+        `bb._ga_cfg` to stash queries and arm the capture). No-op when the lambda is 0 / no 3D backbone."""
+        if getattr(self, '_ga_setup_done', False):
+            return getattr(self, '_ga_on', False)
+        self._ga_setup_done, self._ga_on = True, False
+        lam = float(getattr(self.args, 'vision_3d_ground_attn_lambda', 0.0) or 0.0)
+        base, bb = self._ground_attn_backbone(model)
+        if lam <= 0 or bb is None:
+            return False
+        from swift.model.vision_3d.ground_attn import RopeQKCapture
+        layers = [int(x) for x in str(getattr(self.args, 'vision_3d_ground_attn_layers', '') or '').split(',')
+                  if x.strip()]
+        bb._ga_capture = RopeQKCapture(base, layers)
+        bb._ga_cfg = {'numbers': str(getattr(self.args, 'vision_3d_ground_attn_numbers', 'all') or 'all'),
+                      'max_queries': int(getattr(self.args, 'vision_3d_ground_attn_max_queries', 64) or 64),
+                      'target': str(getattr(self.args, 'vision_3d_ground_attn_target', 'remaining') or 'remaining')}
+        self._ga_on = True
+        logger.info(f'ground_attn ON: lambda={lam} layers={bb._ga_capture.layers} cfg={bb._ga_cfg} '
+                    f'vis_floor={getattr(self.args, "vision_3d_ground_attn_vis_floor", 0.0)} '
+                    f'(capture wraps {bb._ga_capture.mod.__name__}.apply_rotary_pos_emb)')
+        return True
+
+    def _add_ground_attn_loss(self, model, loss, mode, channels=None):
+        """Grounding attention loss on the q/k captured during this forward (see ground_attn.py). Training: added as
+        lambda * loss; eval: logged only. Metrics: ground_attn_in (share of visual attention inside the GT box,
+        mean over heads) vs ground_attn_chance (share of visual tokens inside), ground_attn_vis (visual share)."""
+        if not self._setup_ground_attn(model):
+            return loss
+        _base, bb = self._ground_attn_backbone(model)
+        cap, items = getattr(bb, '_ga_capture', None), getattr(bb, '_ga_items', None) or []
+        if cap is None:
+            return loss
+        cap.disarm()                                       # backward recomputes (activation checkpointing) don't capture
+        keep = {x.strip() for x in str(getattr(self.args, 'vision_3d_ground_attn_channels', '') or '').split(',')
+                if x.strip()}
+        if keep and channels is not None:
+            items = [it for it in items if it[0] < len(channels) and channels[it[0]] in keep]
+        from swift.model.vision_3d.ground_attn import compute_loss
+        gl, m = compute_loss(cap, items, float(getattr(self.args, 'vision_3d_ground_attn_vis_floor', 0.0) or 0.0))
+        cap.clear()
+        bb._ga_items = None
+        if gl is None:
+            return loss
+        if self.model.training:
+            if not gl.requires_grad:
+                logger.warning_once('ground_attn: the loss has no gradient (q/k captured without grad -- reentrant '
+                                    'activation checkpointing?). Use gradient_checkpointing_kwargs use_reentrant=false.')
+            lam = float(getattr(self.args, 'vision_3d_ground_attn_lambda', 0.0) or 0.0)
+            loss = loss + lam * gl.to(loss.device)
+        metrics = self.custom_metrics[mode]
+        metrics['ground_attn_loss'].update(gl.detach())
+        metrics['ground_attn_in'].update(m['in_share'])
+        metrics['ground_attn_chance'].update(m['chance'])
+        metrics['ground_attn_vis'].update(m['vis_share'])
+        for b, ms in (m.get('per_sample') or {}).items():
+            ch = channels[b] if channels is not None and b < len(channels) else None
+            if ch is not None:
+                metrics[f'ground_attn_in/{ch}'].update(ms['in_share'])
+                metrics[f'ground_attn_chance/{ch}'].update(ms['chance'])     # judge in vs chance per dataset
+        return loss
+
+    def _log_crossattn_scale(self, model, mode):
+        """Is the slow cross-attention path open? Per block: |gate_scale * o_proj.weight| (Frobenius). Stays ~0
+        for a dead path (tanh gate ~1e-4, or a zero_out o_proj that never moved). Monitoring only."""
+        base = model
+        for _ in range(4):
+            if hasattr(base, 'visual_3d'):
+                break
+            base = getattr(base, 'module', base)
+        blocks = getattr(getattr(base, 'visual_3d', None), 'cross_blocks', None)
+        if not blocks or not self.model.training:
+            return
+        with torch.no_grad():
+            for i, cb in enumerate(blocks):
+                w = cb.o_proj.weight
+                if w.numel() == 0:                                  # ZeRO-3 partitioned: skip
+                    return
+                self.custom_metrics[mode][f'xattn_out_norm/{i}'].update(
+                    (cb.gate_scale().float() * w.float().norm()).detach())
 
     def training_step(self, model, inputs, *args, **kwargs):
         with self.template.forward_context(self.model, inputs):
+            if os.environ.get('CT_PROFILE') == '1':                 # 19-Nov opt-in time breakdown (ct_profile.py)
+                if getattr(self, '_ct_profiler', None) is None:
+                    from .ct_profile import CTStepProfiler
+                    self._ct_profiler = CTStepProfiler(self)
+                return self._ct_profiler.run(lambda: super(Seq2SeqTrainer, self).training_step(
+                    model, inputs, *args, **kwargs), model, inputs)
             return super().training_step(model, inputs, *args, **kwargs)

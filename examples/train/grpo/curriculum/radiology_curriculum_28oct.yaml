@@ -1,0 +1,108 @@
+# Radiology RL reward curriculum (28_oct = v1 + wrong-format penalty). Read by:
+#   - the reward plugin (examples/train/grpo/plugin/radiology_reward.py) when RADREWARD_CURRICULUM points here
+#   - the GRPO trainer (swift/rlhf_trainers/grpo_trainer.py) for the SFT loss on invalid prompts
+#   - the data builder (/cache/fast_data_nas71/janhavi/data/rl_training/build_curriculum_stages.py)
+# Without RADREWARD_CURRICULUM the legacy reward (incl. constraint-based RL / dual ascent) is used unchanged.
+#
+# Each stage maximizes a FIXED weighted average of normalized components (all in [0,1]):
+#   embedding        report text vs GT report: mean over findings/impression/reasoning of (cos+1)/2 with the
+#                    radiology encoder; for ASP prompts, the ASP reward's `embedding.asp_component` term
+#   presence_logprob class-balanced soft score from the rollout's own true/false presence-token probabilities:
+#                    (mean_{GT-true} P(true) + mean_{GT-false} (1-P(true))) / 2   (0.5 = chance)
+#   balanced_acc     hard (sensitivity + specificity) / 2 over the finding vocabulary   (0.5 = chance)
+#   bbox / kgraph    the existing bbox / knowledge-graph task rewards
+#   token_acc        token overlap of the rollout with the reference answer
+#   legacy           the legacy constraint-capable reward (use only if a stage should optimize it)
+# A prompt is VALID for a stage if any `valid_if` component applies to its task + ground truth (decided per
+# prompt, so all rollouts of a GRPO group share validity). Invalid prompts get `invalid.reward` and, when
+# `invalid.sft_loss_weight` > 0, the trainer adds weight x SFT cross-entropy on their reference answer.
+
+schedule: fraction            # stage `until` = fraction of max_steps (or `step` = absolute global step)
+apply_penalties: true         # also apply the cls_tokens no-tag / ASP-length (env) and format_penalty multipliers
+
+format_penalty:               # 28_oct: wrong answer format for a sub-task -> score x mult (overrides RADREWARD_FORMAT_*)
+  mult: 0.0                   # 0 = a wrong-format answer scores below an empty one, so GRPO ranks it last in its group
+  compound_mult: 0.5          # wrong-format PART of a compound answer (e.g. cls_json,ontology answered with the ontology
+                              # report only: SFT does this ~always, 18/18648 13_oct rollouts had the JSON) -> halve, not zero
+  apply_to_invalid: true      # also scale invalid rows' token_acc reward (e.g. a bbox list for cls_json in the bbox stage)
+  expect:                     # formats: bbox_list | presence_json | cls_tags | empty | other  (answer_format())
+    cls_json: [presence_json, empty]   # 27_oct eval: 13_oct answered cls_json with a bbox list on 35% of studies
+    bbox: [bbox_list, empty]
+log_all_components: false     # true -> compute and log every component for every row (slower)
+baseline_file: null           # optional json {"<task>": mean reward of the SFT model} -> logs delta_vs_baseline
+
+component_tasks:              # which sub-tasks may produce each component (compound tasks: per part)
+  embedding: [ontology, asp]
+  presence_logprob: [cls_json]
+  balanced_acc: [cls_json, cls_tokens, ontology]
+  bbox: [bbox]
+  kgraph: [kgraph]
+  token_acc: ['*']
+  legacy: ['*']
+
+embedding:
+  asp_component: sections     # AspReward component used as the ASP embedding score
+
+presence:
+  universe: vocab             # negatives = finding vocabulary minus GT positives (`written` = only written tags)
+  missing_positive: 0.0       # GT-true tag the model did not write
+  missing_negative: 1.0       # GT-false tag the model did not write (a confident 'false')
+  family_credit: 0.5          # GT-true tag not written but a same-family tag was: credit x its P(true)
+  require_logprobs: false     # true -> rollouts without usable token log-probs score 0 instead of hard 0/1
+
+balanced_acc:
+  family_credit: 0.5
+
+token_acc:
+  metric: f1                  # f1 (multiset token F1) | prefix (position-wise) | lcs (difflib ratio)
+  max_tokens: 2048
+
+sft_loss:                     # trainer-side SFT loss on invalid prompts' reference answers
+  enabled: true
+  max_examples_per_step: 1    # SFT examples added to each optimizer micro-step (per GPU)
+  max_solution_tokens: 2048   # reference answers are truncated to this many tokens
+  max_buffer: 256
+
+data:                         # used by build_curriculum_stages.py to build one stage-ordered parquet
+  output: /cache/fast_data_nas71/janhavi/data/rl_training/curriculum_28oct/curriculum_28oct.parquet
+  seed: 0
+  prompts_per_step: 4         # per_device_train_batch_size x world_size x GA / num_generations (13_oct: 48/12)
+  until_tolerance: 0.01       # builder fails if stage row fractions differ from `until` by more than this
+  fill_missing: {safety_score: 1.0, n_present_tags: 0}
+  sources:                    # pooled, de-duplicated by (task, image_id); sampled without replacement
+    - /cache/fast_data_nas71/janhavi/data/rl_training/exp1/exp1_mixed_ds.parquet
+    - /cache/fast_data_nas71/janhavi/data/rl_training/exp1/asp_standalone.parquet
+    - /cache/fast_data_nas71/janhavi/data/rl_training/exp1/cls_json_standalone.parquet
+    - /cache/fast_data_nas71/janhavi/data/rl_training/exp1/cls_tokens_standalone.parquet
+    - /cache/fast_data_nas71/janhavi/data/rl_training/exp1/exp1_easy.parquet
+    - /cache/fast_data_nas71/janhavi/data/rl_training/exp1/exp1_medium.parquet
+    - /cache/fast_data_nas71/janhavi/data/rl_training/exp1/exp1_hard.parquet
+
+stages:
+  - name: embedding           # 1. report / ASP quality
+    until: 0.25
+    components: {embedding: 1.0}
+    valid_if: [embedding]
+    invalid: {reward: token_acc, sft_loss_weight: 0.05}
+    data: {ontology: 1500, asp: 1500, 'cls_json,ontology': 600, bbox: 350, cls_json: 350}
+
+  - name: presence_logprob    # 2. confident, correct true/false per finding
+    until: 0.50
+    components: {presence_logprob: 1.0}
+    valid_if: [presence_logprob]
+    invalid: {reward: token_acc, sft_loss_weight: 0.05}
+    data: {cls_json: 2600, 'cls_json,ontology': 1100, ontology: 300, bbox: 300}
+
+  - name: sens_spec           # 3. hard calls: (sensitivity + specificity) / 2
+    until: 0.75
+    components: {balanced_acc: 1.0}
+    valid_if: [balanced_acc]
+    invalid: {reward: token_acc, sft_loss_weight: 0.05}
+    data: {cls_json: 1200, cls_tokens: 600, ontology: 600, 'cls_json,ontology': 1300, bbox: 300, kgraph: 300}
+
+  - name: bbox                # 4. localization
+    until: 1.00
+    components: {bbox: 1.0}
+    valid_if: [bbox]
+    invalid: {reward: token_acc, sft_loss_weight: 0.05}
+    data: {bbox: 3500, kgraph: 450, cls_json: 350}

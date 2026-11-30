@@ -147,6 +147,49 @@ class TrainArgumentsMixin:
     # VICReg anti-collapse rank-reg on the 3D encoder's pre-projector tokens (backbone._rankreg_feats).
     # lambda 0 => off (no compute). var floors each dim's std at gamma; cov (the operative term per the
     # collapse diagnostic) decorrelates dims to raise effective rank. cov is computed on a token subsample.
+    # PS3 (D3) selection-head focal loss weight; only used when the model was built with --vision_3d_ps3.
+    vision_3d_ps3_sel_lambda: float = 1.0
+    # Box head (only when the model was built with --vision_3d_box_head): total-loss weight, weight of the
+    # attention-on-box term inside the head loss, and dataset channels whose boxes do not supervise the head.
+    vision_3d_box_head_lambda: float = 1.0
+    vision_3d_box_head_attn_lambda: float = 1.0
+    vision_3d_box_head_exclude_channels: str = ''
+    # 'hungarian_any' (06-Nov): minimum-cost matching among ALL boxes of the same answer, label ignored -- for shuffled
+    #   lists whose label follows the box (anatomy: every label unique, so 'hungarian' degenerates to 'order').
+    # 'order': box query k is trained on the k-th GT box of the answer (original). 'hungarian': targets are
+    #   re-assigned among same-label boxes of the same answer by minimum-cost matching (order-free set loss).
+    vision_3d_box_head_match: str = 'order'
+    # Grounding attention loss (vision_3d/ground_attn.py, 06-Nov): at every coordinate-digit query of a `"bbox_3d"`
+    #   array, -log(share of the visual attention that lands on the visual tokens -- fast cells and inline crop
+    #   tokens -- overlapping that array's GT box), mean over heads in probability space, in the full-attention
+    #   layers. Added per MICRO-batch (like the box head): scale with gradient accumulation. 0 = off (no capture).
+    #   layers: comma list of decoder layer indices ('' = every full-attention layer); numbers: 'all' 6 numbers or
+    #   'first3' (the centre, with CT_BOX_FORMAT=center); max_queries per sample (random subset); vis_floor: hinge
+    #   on the total visual share (0 = off); channels: comma list of dataset channels to supervise ('' = all).
+    vision_3d_ground_attn_lambda: float = 0.0
+    vision_3d_ground_attn_layers: str = ''
+    vision_3d_ground_attn_numbers: str = 'all'
+    vision_3d_ground_attn_max_queries: int = 64
+    vision_3d_ground_attn_vis_floor: float = 0.0
+    vision_3d_ground_attn_channels: str = ''
+    # 'remaining' (default): queries that choose the next box (first z0 digits, while the written prefix matches
+    #   several boxes) target the UNION of the answer's not-yet-written boxes -- order-free (shuffled lists) and
+    #   anti-loop (never the boxes already written); 'own': each query targets its own array's box only.
+    vision_3d_ground_attn_target: str = 'remaining'
+    # Distance-aware coordinate loss on the LM's own digit tokens inside every `"bbox_3d": [...]` of the answer
+    #   (teacher-forced). Each digit's softmax over the ten digit tokens is scored by the EXPECTED |value error|
+    #   it implies, place-weighted: (place/100) * sum_d p(d) |d - d_gt| (hundreds digit off by 3 -> 3.0, tens
+    #   digit off by 3 -> 0.3), so a wrong coordinate costs more the further it is from the GT -- unlike CE,
+    #   which charges 199-vs-200 the same as 900-vs-200. Summed over digit tokens / num_items_in_batch (like the
+    #   LM loss, so no grad-accumulation rescaling). 0 = off. Channels: comma list to restrict ('' = all).
+    coord_dist_loss_lambda: float = 0.0
+    coord_dist_loss_channels: str = ''
+    # Box-overlap loss on the LM's own coordinates (same digit positions): each coordinate's soft value
+    #   (sum_digits place * E[digit], teacher-forced) -> predicted box -> 1 - Dice (or 1 - GIoU) vs the GT box.
+    #   Dice/IoU have no gradient while boxes do not overlap; 'giou' does. Summed over boxes / the LM-loss token
+    #   count (one box weighs like one token at lambda 1). 0 = off. Uses coord_dist_loss_channels too.
+    coord_box_loss_lambda: float = 0.0
+    coord_box_loss: str = 'dice'
     vision_3d_rankreg_lambda: float = 0.0
     vision_3d_rankreg_var_w: float = 1.0
     vision_3d_rankreg_cov_w: float = 1.0
@@ -162,6 +205,10 @@ class TrainArgumentsMixin:
     # adapter/patch-embed learn first, protecting the tower during the early window where collapse sets in).
     # 0 => off. Applied via a callback that toggles requires_grad; the params stay in the optimizer.
     vision_3d_vit_freeze_steps: int = 0
+    # 26-Nov speed recipe: after `vision_3d_freeze_lower_after_steps` steps, freeze the 3D encoder's patch embed +
+    # pos_embed + blocks[0:vision_3d_freeze_lower_blocks] (backward then stops there). 0 blocks => off.
+    vision_3d_freeze_lower_blocks: int = 0
+    vision_3d_freeze_lower_after_steps: int = 0
     # Log the collapse detector (centered effective rank + top singular-value fraction of the pre-proj tokens
     # that the forward ALREADY computed -> no extra forward). Tracks the 12->1 rank collapse from Phase-0.
     log_collapse_metrics: bool = False

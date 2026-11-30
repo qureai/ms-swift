@@ -107,6 +107,11 @@ class Template(ProcessorMixin):
         vision_3d_max_tokens: Optional[int] = None,
         vision_3d_slowfast: bool = False,
         vision_3d_fast_grid: str = '4,8,8',
+        vision_3d_fast_rope_3d: bool = False,
+        ct_inplane_tokens: Optional[int] = None,
+        vision_3d_ps3: bool = False,
+        vision_3d_ps3_exclude_channels: str = 'anat_loc',
+        vision_3d_ps3_inline_layout: Optional[str] = None,
         vision_3d_patch_size: Optional[int] = None,
         vision_3d_temporal_patch_size: Optional[int] = None,
         vision_3d_merge_size: Optional[int] = None,
@@ -156,6 +161,17 @@ class Template(ProcessorMixin):
         self.vision_3d_slowfast = bool(vision_3d_slowfast)
         _fg = vision_3d_fast_grid.split(',') if isinstance(vision_3d_fast_grid, str) else vision_3d_fast_grid
         self.vision_3d_fast_count = int(int(_fg[0]) * int(_fg[1]) * int(_fg[2])) if self.vision_3d_slowfast else None
+        self.vision_3d_fast_grid = tuple(int(x) for x in _fg)
+        # GROUNDING_3D.md (all off by default): B1 emit a [Tf, m*Hf, m*Wf] video grid for 3D M-RoPE; D1 in-plane
+        # first resize; D3 PS3 also loads the native int16 HU volume + parses GT finding boxes per sample.
+        self.vision_3d_fast_rope_3d = bool(vision_3d_fast_rope_3d)
+        self.ct_inplane_tokens = ct_inplane_tokens
+        self.vision_3d_ps3 = bool(vision_3d_ps3)
+        self.vision_3d_ps3_exclude_channels = tuple(
+            x.strip() for x in str(vision_3d_ps3_exclude_channels or '').split(',') if x.strip())
+        # PS3 inline crops ('K,t,h,w'; None = off): each volume's <video> also carries K*t*h*w crop tokens
+        self.vision_3d_ps3_inline_layout = tuple(int(x) for x in str(vision_3d_ps3_inline_layout).split(',')) \
+            if vision_3d_ps3_inline_layout else None
         # 3D-encoder patch geometry (from --vision_3d_model's config); used by variable-resolution CT so it
         # works with any Qwen vision tower. None -> fall back to the host processor geometry.
         self.vision_3d_patch_size = vision_3d_patch_size

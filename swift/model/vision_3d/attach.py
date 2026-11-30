@@ -44,6 +44,198 @@ def infer_encoder_dim(tower: nn.Module) -> Optional[int]:
     return None
 
 
+def resolve_fast_grid(args, saved: dict) -> tuple:
+    """Fast grid (Tf, Hf, Wf). `--vision_3d_fast_grid_override` (D2) > the reloaded checkpoint's saved grid >
+    `--vision_3d_fast_grid`. The override exists because a warm-start's saved grid otherwise always wins;
+    proj_fast's shape does not depend on the grid, so any grid loads the same weights."""
+    fg = getattr(args, 'vision_3d_fast_grid_override', None) or saved.get('fast_grid') \
+        or getattr(args, 'vision_3d_fast_grid', '4,8,8')
+    return tuple(int(x) for x in (fg.split(',') if isinstance(fg, str) else fg))
+
+
+def grounding_config_from(args, saved: dict) -> dict:
+    """GROUNDING_3D.md features as recorded in `vision_3d_config`: B1 `fast_rope_3d`, D1 `ct_inplane_tokens`,
+    D3 `ps3` (dict or None). A flag passed ON wins; otherwise the reloaded checkpoint's saved value is used
+    (so a trained checkpoint reloads with the features it was trained with). Defaults = all off.
+    PS3: an explicitly passed `--vision_3d_ps3 true` uses the CLI k/crop/zoom/inject_layers (e.g. warm-start a
+    phase-1 checkpoint into phase 2 with injection; new gates start at zero); otherwise the saved dict."""
+    rope = bool(getattr(args, 'vision_3d_fast_rope_3d', False)) or bool(saved.get('fast_rope_3d'))
+    inplane = getattr(args, 'ct_inplane_tokens', None) or saved.get('ct_inplane_tokens') or None
+    ps3 = None
+    if getattr(args, 'vision_3d_ps3', False) and not getattr(args, '_ps3_from_saved', False):
+        from .ps3 import PS3Config
+        ps3 = PS3Config.from_string_args(
+            k=getattr(args, 'vision_3d_ps3_k', 8), crop=getattr(args, 'vision_3d_ps3_crop', '16,96,96'),
+            zoom=getattr(args, 'vision_3d_ps3_zoom', 2.0),
+            inject_layers=getattr(args, 'vision_3d_ps3_inject_layers', '')).to_dict()
+    elif saved.get('ps3'):
+        ps3 = dict(saved['ps3'])
+    gt_frac = getattr(args, 'vision_3d_ps3_gt_frac', None)
+    # Option D: PS3 crops also go through the LLM sequence. Explicit flag (True/False) wins, else the saved value.
+    inline_flag = getattr(args, 'vision_3d_ps3_inline', None)
+    if ps3 is not None:
+        inline = bool(inline_flag) if inline_flag is not None else bool((saved.get('ps3') or {}).get('inline'))
+        if inline:
+            ps3['inline'] = True
+        else:
+            # 26-Nov: also drop the inline-only keys a reloaded inline checkpoint carries (crop projector / scaled
+            # positions / spatial RoPE) -- otherwise `--vision_3d_ps3_inline false` on such a checkpoint trips the
+            # "requires --vision_3d_ps3_inline" checks below.
+            for key in ('inline', 'crop_proj', 'inline_pos', 'inline_rope'):
+                ps3.pop(key, None)
+    elif inline_flag:
+        raise ValueError('--vision_3d_ps3_inline requires --vision_3d_ps3.')
+    # 05-Nov crop fixes, kept in the ps3 dict (explicit flag > saved > off; absent keys = old checkpoints).
+    saved_ps3 = saved.get('ps3') or {}
+    cp_flag = getattr(args, 'vision_3d_ps3_crop_proj', None)
+    pos_flag = getattr(args, 'vision_3d_ps3_inline_pos', None)
+    if ps3 is not None and ps3.get('inline'):
+        if bool(cp_flag) if cp_flag is not None else bool(saved_ps3.get('crop_proj')):
+            ps3['crop_proj'] = True
+        else:
+            ps3.pop('crop_proj', None)
+        pos_mode = str(pos_flag).lower() if pos_flag is not None else str(saved_ps3.get('inline_pos') or 'zero')
+        if pos_mode not in ('zero', 'scaled'):
+            raise ValueError(f"--vision_3d_ps3_inline_pos must be 'zero' or 'scaled', got {pos_flag!r}")
+        if pos_mode == 'scaled':
+            ps3['inline_pos'] = 'scaled'
+        else:
+            ps3.pop('inline_pos', None)
+    elif cp_flag or (pos_flag is not None and str(pos_flag).lower() == 'scaled'):
+        raise ValueError('--vision_3d_ps3_crop_proj / --vision_3d_ps3_inline_pos scaled require --vision_3d_ps3_inline.')
+    # 06-Nov inline crop RoPE mode (explicit > saved > 'slot'); key only when 'spatial' -> old configs unchanged
+    rope_flag = getattr(args, 'vision_3d_ps3_inline_rope', None)
+    rope_mode = str(rope_flag).lower() if rope_flag is not None else (
+        str(saved_ps3.get('inline_rope') or 'slot') if (ps3 is not None and ps3.get('inline')) else 'slot')
+    if rope_mode not in ('slot', 'spatial'):
+        raise ValueError(f"--vision_3d_ps3_inline_rope must be 'slot' or 'spatial', got {rope_flag!r}")
+    if rope_mode == 'spatial':
+        if ps3 is None or not ps3.get('inline'):
+            raise ValueError('--vision_3d_ps3_inline_rope spatial requires --vision_3d_ps3_inline.')
+        ps3['inline_rope'] = 'spatial'
+    elif ps3 is not None:
+        ps3.pop('inline_rope', None)
+    if ps3 is not None:
+        if gt_frac is not None:            # training-only knob: an explicit value wins, else saved, else default
+            ps3['gt_frac'] = float(gt_frac)
+        elif 'gt_frac' in (saved.get('ps3') or {}):
+            ps3['gt_frac'] = float(saved['ps3']['gt_frac'])
+        jit = getattr(args, 'vision_3d_ps3_jitter', None)
+        if jit is not None:                # training-only knob, same precedence as gt_frac
+            ps3['jitter'] = float(jit)
+        elif 'jitter' in (saved.get('ps3') or {}):
+            ps3['jitter'] = float(saved['ps3']['jitter'])
+    # B2 position tags on the slow cross-attn K/V: stored as the Fourier band count (None = off).
+    if getattr(args, 'vision_3d_crossattn_pos', False):
+        cpos = int(getattr(args, 'vision_3d_crossattn_pos_n_freq', 8))
+    else:
+        cpos = saved.get('crossattn_pos') or None
+    # Fix 1 cross-attn gate mode: explicit flag > saved > legacy 'tanh' (old checkpoints have no key -> tanh)
+    gate_mode = getattr(args, 'vision_3d_crossattn_gate_mode', None) or saved.get('crossattn_gate_mode') or 'tanh'
+    # Box head: explicit `--vision_3d_box_head true` uses the CLI dim/heads; a reloaded checkpoint its saved dict.
+    box_head = None
+    if getattr(args, 'vision_3d_box_head', False) and not getattr(args, '_box_head_from_saved', False):
+        box_head = {'dim': int(getattr(args, 'vision_3d_box_head_dim', 512)),
+                    'heads': int(getattr(args, 'vision_3d_box_head_heads', 8))}
+    elif saved.get('box_head'):
+        box_head = dict(saved['box_head'])
+    # Visual-embedding scale fix: {'rms': target} or None. Explicit True uses --vision_3d_embed_norm_rms, else the
+    # saved target, else 'auto' (resolved to the text-embedding RMS by attach and then recorded). False -> off.
+    en_flag = getattr(args, 'vision_3d_embed_norm', None)
+    en_rms = getattr(args, 'vision_3d_embed_norm_rms', None)
+    saved_en = saved.get('embed_norm') or None
+    if en_flag is None:
+        embed_norm = dict(saved_en) if saved_en else None
+    elif en_flag:
+        embed_norm = {'rms': float(en_rms) if en_rms is not None else (saved_en or {}).get('rms', 'auto')}
+    else:
+        embed_norm = None
+    if ps3 is not None and ps3.get('inline_pos') == 'scaled' and embed_norm is None:
+        raise ValueError("--vision_3d_ps3_inline_pos scaled requires --vision_3d_embed_norm.")
+    out = {'fast_rope_3d': rope, 'ct_inplane_tokens': int(inplane) if inplane else None, 'ps3': ps3,
+           'crossattn_pos': cpos, 'crossattn_gate_mode': gate_mode, 'box_head': box_head}
+    if embed_norm is not None:             # key only when on -> old/off configs stay byte-identical
+        out['embed_norm'] = embed_norm
+    return out
+
+
+def _text_embedding_rms(model, default: float = 0.015) -> float:
+    """Per-element RMS of the LLM's input (text) embedding table (= mean row norm / sqrt(hidden)): the scale the
+    visual embeddings are normalised to by --vision_3d_embed_norm. Falls back to `default` when the table is
+    partitioned (ZeRO-3) or unavailable."""
+    try:
+        w = model.get_input_embeddings().weight
+        if w.numel() == 0:
+            raise ValueError('partitioned')
+        return float(w.detach().float().pow(2).mean().sqrt())
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f'vision_3d: could not measure the text-embedding RMS ({e}); using {default}.')
+        return float(default)
+
+
+def _post_overlay_crop_fixes(backbone) -> None:
+    """After the weight overlay: a checkpoint WITHOUT the new modules (warm start from an older run) gets
+    proj_crop initialised from the (now trained) proj_fast, and -- in 'scaled' position mode -- a fresh default
+    init of ps3_inline_pos instead of the old near-zero weights it would otherwise inherit."""
+    keys = getattr(backbone, '_overlaid_keys', set()) or set()
+    mods = []
+    if backbone.proj_crop is not None and not any(k.startswith('proj_crop.') for k in keys):
+        mods.append('proj_crop')
+    if backbone.embed_norm_pos is not None and not any(k.startswith('embed_norm_pos.') for k in keys):
+        mods.append('pos')
+    if not mods:
+        return
+    params = [p for p in backbone.parameters() if hasattr(p, 'ds_id')]
+    ctx = None
+    if params:
+        import deepspeed
+        ctx = deepspeed.zero.GatheredParameters(params, modifier_rank=0)
+        ctx.__enter__()
+    try:
+        if 'proj_crop' in mods:
+            backbone.proj_crop.init_from(backbone.proj_fast)
+            logger.info('vision_3d: proj_crop initialised from proj_fast (checkpoint had no crop projector).')
+        if 'pos' in mods:
+            backbone.ps3_inline_pos.reset_parameters()
+            logger.info("vision_3d: ps3_inline_pos re-initialised for 'scaled' mode (checkpoint had zero-init positions).")
+    finally:
+        if ctx is not None:
+            ctx.__exit__(None, None, None)
+
+
+def _maybe_reinit_cross_blocks(backbone, args, saved: dict, gate_mode: str) -> bool:
+    """Fix 1: after the weight overlay, re-initialise the cross-attn blocks when warm-starting a 'zero_out' run
+    from a checkpoint whose blocks were trained under the (dead) tanh gate -- their q/k/v/o are noise-drifted and,
+    with the gate now a fixed ~1 scale, would inject that noise. Policy (`--vision_3d_crossattn_reinit`):
+    'auto' -> only when gate_mode == 'zero_out', the checkpoint's saved mode is not 'zero_out' (absent = old =
+    tanh) and cross-attn weights were actually loaded; 'true' / 'false' force it. Returns True if re-initialised."""
+    blocks = getattr(backbone, 'cross_blocks', None)
+    if not blocks:
+        return False
+    policy = str(getattr(args, 'vision_3d_crossattn_reinit', 'auto') or 'auto').lower()
+    loaded = any(k.startswith('cross_blocks.') for k in getattr(backbone, '_overlaid_keys', ()))
+    if policy in ('true', '1', 'yes'):
+        do = True
+    elif policy in ('false', '0', 'no'):
+        do = False
+    else:
+        do = gate_mode == 'zero_out' and (saved.get('crossattn_gate_mode') or 'tanh') != 'zero_out' and loaded
+    if not do:
+        return False
+    params = [p for p in blocks.parameters() if hasattr(p, 'ds_id')]
+    if params:
+        import deepspeed
+        with deepspeed.zero.GatheredParameters(params, modifier_rank=0):
+            for cb in blocks:
+                cb.reinit_()
+    else:
+        for cb in blocks:
+            cb.reinit_()
+    logger.info(f'vision_3d: cross-attn blocks RE-INITIALISED for gate_mode={gate_mode} (policy={policy}, '
+                f'checkpoint mode={saved.get("crossattn_gate_mode") or "tanh"}, loaded={loaded}).')
+    return True
+
+
 def _load_trained_vision_3d_weights(backbone: nn.Module, model_dir: Optional[str]) -> int:
     """Overlay trained `visual_3d.*` weights from a checkpoint dir onto a freshly-built backbone.
 
@@ -73,6 +265,8 @@ def _load_trained_vision_3d_weights(backbone: nn.Module, model_dir: Optional[str
                     state[k[len(prefix):]] = v
     if not state:
         return 0
+    from .geometry import adapt_state_to_geometry       # 19-Nov: old 16/2/2 checkpoint -> re-patched encoder
+    state = adapt_state_to_geometry(backbone, state)
     # Under DeepSpeed ZeRO-3 the freshly-built backbone params are partitioned (numel()==0 shards),
     # so a plain load_state_dict raises a size mismatch. Gather them for the load, then let deepspeed
     # re-partition on context exit. `GatheredParameters` is a no-op for non-ZeRO-3 params.
@@ -83,9 +277,67 @@ def _load_trained_vision_3d_weights(backbone: nn.Module, model_dir: Optional[str
             missing, unexpected = backbone.load_state_dict(state, strict=False)
     else:
         missing, unexpected = backbone.load_state_dict(state, strict=False)
+    backbone._overlaid_keys = set(state)
     logger.info(f'vision_3d: overlaid {len(state)} trained visual_3d tensors from checkpoint `{model_dir}` '
                 f'(missing={len(missing)}, unexpected={len(unexpected)}, zero3={bool(zero3_params)}).')
     return len(state)
+
+
+def _patch_vision_rope_bf16() -> None:
+    """26-Nov: replace the vision-tower RoPE (which upcasts q/k to fp32 in every block) with a bf16 version in the
+    Qwen3.5 / Qwen3-VL modeling modules. The attention forward looks the function up at call time, so patching the
+    module attribute is enough. Numerically ~identical (measured rel. diff 1e-3 on a block's output)."""
+    import importlib
+    for mod_name in ('transformers.models.qwen3_5.modeling_qwen3_5', 'transformers.models.qwen3_vl.modeling_qwen3_vl'):
+        try:
+            M = importlib.import_module(mod_name)
+        except Exception:  # noqa: BLE001
+            continue
+        if getattr(M, '_ct_rope_bf16', False) or not hasattr(M, 'apply_rotary_pos_emb_vision'):
+            continue
+        rotate_half = M.rotate_half
+
+        def apply_rotary_pos_emb_vision(q, k, cos, sin, _rh=rotate_half):
+            cos, sin = cos.unsqueeze(-2).to(q.dtype), sin.unsqueeze(-2).to(q.dtype)
+            return (q * cos) + (_rh(q) * sin), (k * cos) + (_rh(k) * sin)
+
+        M.apply_rotary_pos_emb_vision = apply_rotary_pos_emb_vision
+        M._ct_rope_bf16 = True
+        logger.info(f'vision_3d: vision RoPE in bf16 ({mod_name}.apply_rotary_pos_emb_vision patched).')
+
+
+def select_linear_attn_kernel(model: nn.Module, mode: str = 'auto') -> Optional[str]:
+    """26-Nov: pick the Qwen3.5 Gated-DeltaNet chunk kernel per GPU (see `--linear_attn_kernel`). Returns the choice
+    ('fla' / 'torch') or None when the model has no such layers / fla is not installed."""
+    import importlib.util
+    try:
+        import transformers.models.qwen3_5.modeling_qwen3_5 as M
+    except Exception:  # noqa: BLE001
+        return None
+    gdn = [m for m in model.modules() if type(m).__name__.endswith('GatedDeltaNet')]
+    if not gdn or M.chunk_gated_delta_rule is None:
+        return None
+    mode = str(mode or 'auto').lower()
+    if mode not in ('auto', 'fla', 'torch'):
+        raise ValueError(f"--linear_attn_kernel must be auto|fla|torch, got {mode!r}")
+    choice = 'fla'
+    reason = 'forced' if mode != 'auto' else 'fla installed'
+    if mode == 'torch':
+        choice = 'torch'
+    elif mode == 'auto' and torch.cuda.is_available():
+        from packaging import version
+        import triton
+        cap = torch.cuda.get_device_capability()
+        tv = version.parse(triton.__version__.split('+')[0])
+        if (cap[0] == 9 and version.parse('3.4.0') <= tv < version.parse('3.7.1')
+                and importlib.util.find_spec('tilelang') is None):
+            choice, reason = 'torch', (f'Hopper sm_{cap[0]}{cap[1]} + Triton {triton.__version__} without tilelang: fla '
+                                       'chunk_bwd_dqkwg is incorrect there (fla #640)')
+    fn = M.torch_chunk_gated_delta_rule if choice == 'torch' else M.chunk_gated_delta_rule
+    for g in gdn:
+        g.chunk_gated_delta_rule = fn
+    logger.info(f'linear attention ({len(gdn)} GatedDeltaNet layers): {choice} chunk kernel ({reason}).')
+    return choice
 
 
 def attach_vision_3d_encoder(model: nn.Module, processor, args) -> Vision3DBackbone:
@@ -130,10 +382,13 @@ def attach_vision_3d_encoder(model: nn.Module, processor, args) -> Vision3DBackb
     # Slow-Fast: enabled by args OR by a reloaded checkpoint's saved config; structure must be rebuilt
     # (proj_fast) BEFORE the trained weights are overlaid on resume.
     slowfast_enabled = bool(getattr(args, 'vision_3d_slowfast', False)) or bool(saved.get('slowfast_enabled'))
-    _fg = saved.get('fast_grid') or getattr(args, 'vision_3d_fast_grid', '4,8,8')
-    fast_grid = tuple(int(x) for x in (_fg.split(',') if isinstance(_fg, str) else _fg))
+    fast_grid = resolve_fast_grid(args, saved)
+    grounding = grounding_config_from(args, saved)
     fast_pool = saved.get('fast_pool') or getattr(args, 'vision_3d_fast_pool', 'avgmax')
-    slow_max_tokens = int(saved.get('slow_max_tokens') or getattr(args, 'vision_3d_slow_max_tokens', 4096))
+    # 19-Nov: an explicitly passed cap wins (it only bounds the slow K/V length, no weight depends on it); the saved
+    # value is the fallback for reloads that don't pass it. Before, the saved value always won (16-Nov smoke: 20000
+    # passed, 12000 used).
+    slow_max_tokens = int(getattr(args, 'vision_3d_slow_max_tokens', None) or saved.get('slow_max_tokens') or 4096)
     crossattn_every_n = int(saved.get('crossattn_every_n') or getattr(args, 'vision_3d_crossattn_every_n', 2) or 2)
     ensure_conv3d_patch_embed(
         tower,
@@ -142,6 +397,19 @@ def attach_vision_3d_encoder(model: nn.Module, processor, args) -> Vision3DBackb
         inflate=args.vision_3d_inflate_weights,
         patch_init=getattr(args, 'vision_3d_patch_init', 'random'),
     )
+    # 19-Nov re-patch (patch / temporal patch / merge): explicit override args win, else the checkpoint's saved
+    # geometry, else the tower's own. Runs BEFORE the adapter (which reads the tower config), STA and the overlay
+    # (which resamples an old checkpoint's patch kernel / renames its merger -- geometry.adapt_state_to_geometry).
+    from .geometry import apply_encoder_geometry, tower_geometry
+    if hasattr(tower, 'patch_embed') and hasattr(getattr(tower, 'config', None), 'spatial_merge_size'):
+        apply_encoder_geometry(
+            tower,
+            getattr(args, 'vision_3d_patch_size_override', None) or saved.get('patch_size'),
+            getattr(args, 'vision_3d_temporal_patch_size_override', None) or saved.get('temporal_patch_size'),
+            getattr(args, 'vision_3d_merge_size_override', None) or saved.get('merge_size'))
+        patch_size_used, temporal_patch_size, merge_size_used = tower_geometry(tower)
+    else:
+        patch_size_used = merge_size_used = None
 
     llm_hidden = get_llm_hidden_size(model)
 
@@ -221,6 +489,25 @@ def attach_vision_3d_encoder(model: nn.Module, processor, args) -> Vision3DBackb
         logger.info(f'vision_3d: projector {enc_dim} -> {llm_hidden} (in_channels={in_channels}, '
                     f'max_tokens={max_tokens}).')
 
+    # D3 PS3 selective high-res (opt-in): built here, BEFORE the weight overlay, so its new params
+    # (visual_3d.ps3_sel_head.*, visual_3d.ps3_injector.gates.*) exist to receive trained weights on reload.
+    ps3_cfg = None
+    if grounding['ps3']:
+        if not slowfast_enabled or adapter_type != 'qwen_vl':
+            raise ValueError('--vision_3d_ps3 requires --vision_3d_slowfast and a Qwen-VL 3D encoder.')
+        from swift.utils.ct_windowing import resolve_ct_window_list
+        from .ps3 import PS3Config
+        g = grounding['ps3']
+        ps3_cfg = PS3Config.from_string_args(k=g['k'], crop=g['crop'], zoom=g['zoom'],
+                                             inject_layers=g.get('inject_layers') or (),
+                                             **({'gt_frac': float(g['gt_frac'])} if 'gt_frac' in g else {}),
+                                             **({'jitter': float(g['jitter'])} if 'jitter' in g else {}))
+        ps3_windows = resolve_ct_window_list(list(getattr(args, 'ct_windows', None) or saved.get('ct_windows') or []),
+                                             getattr(args, 'ct_window_base', None) or saved.get('ct_window_base')
+                                             or 'full_range')
+        if 'minmax' in ps3_windows:
+            raise ValueError("--vision_3d_ps3 needs fixed HU windows; ct_window_base 'minmax' depends on the whole "
+                             'volume and cannot be reproduced on a crop.')
     backbone = Vision3DBackbone(
         tower,
         encoder_dim=enc_dim,
@@ -233,10 +520,77 @@ def attach_vision_3d_encoder(model: nn.Module, processor, args) -> Vision3DBackb
         fast_grid=fast_grid,
         fast_pool=fast_pool,
         slow_max_tokens=slow_max_tokens,
+        ps3=ps3_cfg,
+        ps3_windows=ps3_windows if ps3_cfg is not None else None,
     )
     if slowfast_enabled:
         logger.info(f'vision_3d: SLOW-FAST on -> fast_grid={fast_grid} (fast_count={backbone.num_fast_tokens()}), '
                     f'fast_pool={fast_pool}, slow_max_tokens={slow_max_tokens}.')
+    # 26-Nov slow K/V source: explicit flag > checkpoint's saved value > 'merged' (old behaviour). 'stage1' needs the
+    # re-patched encoder's TwoStageMerger (its first stage = r x the in-plane resolution of the merged/fast grid).
+    slow_source = str(getattr(args, 'vision_3d_slow_source', None) or saved.get('slow_source') or 'merged').lower()
+    if slow_source not in ('merged', 'stage1'):
+        raise ValueError(f"--vision_3d_slow_source must be 'merged' or 'stage1', got {slow_source!r}")
+    if slow_source == 'stage1':
+        from .geometry import TwoStageMerger
+        mg = getattr(tower, 'merger', None)
+        if not slowfast_enabled or not isinstance(mg, TwoStageMerger):
+            raise ValueError('--vision_3d_slow_source stage1 needs --vision_3d_slowfast and a re-patched encoder '
+                             '(merge override > the source merge, i.e. a TwoStageMerger).')
+        mg.keep_stage1 = True
+        backbone.slow_source, backbone.slow_r = 'stage1', int(mg.r)
+        logger.info(f'vision_3d: SLOW tokens from merger STAGE 1 -> {mg.r}x the in-plane resolution of the fast/merged '
+                    f'grid ({mg.r ** 2}x tokens; K/V cap {slow_max_tokens} x {mg.r ** 2}).')
+    if bool(getattr(args, 'vision_3d_rope_bf16', False)):
+        _patch_vision_rope_bf16()
+    select_linear_attn_kernel(model, getattr(args, 'linear_attn_kernel', 'auto'))
+    # 25-Nov training-only knobs (read by the template's training splice / the multimodal optimizer; NOT saved
+    # into the checkpoint's vision_3d config, so inference never drops tokens).
+    backbone.fast_dropout = float(getattr(args, 'vision_3d_fast_dropout', 0.0) or 0.0) if slowfast_enabled else 0.0
+    backbone.fast_dropout_mode = str(getattr(args, 'vision_3d_fast_dropout_mode', 'sample') or 'sample')
+    backbone.crossattn_lr = getattr(args, 'vision_3d_crossattn_lr', None)
+    backbone.crossattn_weight_decay = getattr(args, 'vision_3d_crossattn_weight_decay', None)
+    if backbone.fast_dropout > 0:
+        logger.info(f'vision_3d: FAST-TOKEN DROPOUT p={backbone.fast_dropout} mode={backbone.fast_dropout_mode} '
+                    '(training only).')
+    if ps3_cfg is not None:
+        logger.info(f'vision_3d: PS3 on -> K={ps3_cfg.k} crops of {ps3_cfg.crop} native at zoom {ps3_cfg.zoom} '
+                    f'(+{backbone.ps3_extra_tokens} slow tokens/volume), inject_layers={ps3_cfg.inject_layers}.')
+        if grounding['ps3'].get('inline'):     # built BEFORE the weight overlay so trained ps3_inline_pos reloads
+            backbone.enable_ps3_inline()
+            logger.info(f'vision_3d: PS3 crops INLINE in the LLM sequence -> +{backbone.ps3_inline_tokens} <video> '
+                        f'tokens/volume (lattice {backbone.ps3_inline_layout}); new params ps3_inline_pos (zero-init).')
+            if grounding['ps3'].get('crop_proj'):
+                backbone.enable_ps3_crop_proj()
+                logger.info('vision_3d: dedicated PS3 crop projector ON (mean-centred -> LayerNorm -> MLP).')
+            if grounding['ps3'].get('inline_rope') == 'spatial':
+                backbone.ps3_inline_rope = 'spatial'
+                logger.info('vision_3d: inline crop tokens use SPATIAL M-RoPE positions (their true location in the '
+                            'fast grid frame), not fixed slots.')
+    # 05-Nov scale fix: built BEFORE the weight overlay so trained gains reload.
+    if grounding.get('embed_norm'):
+        rms = grounding['embed_norm'].get('rms', 'auto')
+        if rms in (None, 'auto'):
+            rms = _text_embedding_rms(model)
+            grounding['embed_norm'] = {'rms': rms}          # recorded in vision_3d_config -> reload is exact
+        backbone.enable_embed_norm(float(rms))
+        logger.info(f'vision_3d: visual embedding scale fix ON -> fast/crop embeddings RMS-normalised to {rms:.5f} '
+                    f'(text-embedding RMS; norm ~{float(rms) * llm_hidden ** 0.5:.3f}).')
+        if grounding['ps3'] and grounding['ps3'].get('inline_pos') == 'scaled':
+            backbone.enable_ps3_inline_pos_scaled(float(rms))
+            logger.info("vision_3d: inline crop positions 'scaled' (normalised to 0.5x the content scale).")
+    # B1: 3D M-RoPE for the fast <video> tokens -- patch the host's get_rope_index on the INSTANCE (collator and
+    # generation prefill both call it). The template emits the matching [Tf, m*Hf, m*Wf] grid.
+    if grounding['fast_rope_3d']:
+        if not slowfast_enabled:
+            raise ValueError('--vision_3d_fast_rope_3d requires --vision_3d_slowfast (it positions the fast grid).')
+        from .volume_rope import install_volume_rope
+        n_patched = install_volume_rope(model, crop_layout=backbone.ps3_inline_layout)
+        if n_patched == 0 and not any(getattr(getattr(mod, 'get_rope_index', None), '_volume_rope', False)
+                                      for mod in model.modules()):
+            raise ValueError('--vision_3d_fast_rope_3d: no module with get_rope_index/get_vision_position_ids '
+                             'found on the host model (expected Qwen3.5).')
+        logger.info(f'vision_3d: fast tokens use 3D M-RoPE over fast_grid={fast_grid} ({n_patched} module(s) patched).')
     target_dtype = getattr(model, 'dtype', None) or args.torch_dtype or torch.float32
     try:
         backbone = backbone.to(device=model.device)
@@ -249,6 +603,13 @@ def attach_vision_3d_encoder(model: nn.Module, processor, args) -> Vision3DBackb
         backbone.resampler.to(dtype=target_dtype)
     if backbone.proj_fast is not None:
         backbone.proj_fast.to(dtype=target_dtype)
+    if backbone.ps3_inline_pos is not None:
+        backbone.ps3_inline_pos.to(dtype=target_dtype)
+    for _m in (backbone.embed_norm_fast, backbone.embed_norm_crop, backbone.embed_norm_pos, backbone.proj_crop):
+        if _m is not None:
+            _m.to(device=next(backbone.proj.parameters()).device, dtype=target_dtype)
+    if backbone.ps3 is not None:
+        backbone.ps3_sel_head.to(device=next(backbone.proj.parameters()).device, dtype=target_dtype)
     # Recipe: zero-init the projector OUTPUT Linear so step-0 sends no gradient into the tower through the
     # projector (done BEFORE the trained-weight overlay, so a resume restores the real weights over the zeros).
     if bool(getattr(args, 'vision_3d_proj_zero_init', False)):
@@ -309,13 +670,34 @@ def attach_vision_3d_encoder(model: nn.Module, processor, args) -> Vision3DBackb
     sf_layer_idxs = None
     if slowfast_enabled:
         from .slowfast import install_slowfast
-        sf_layer_idxs = install_slowfast(model, backbone, slow_dim=enc_dim, every_n=crossattn_every_n)
+        sf_layer_idxs = install_slowfast(model, backbone, slow_dim=enc_dim, every_n=crossattn_every_n,
+                                         pos_n_freq=grounding['crossattn_pos'] or 0,
+                                         gate_mode=grounding['crossattn_gate_mode'])
         logger.info(f'vision_3d: slow-fast cross-attention installed on decoder layers {sf_layer_idxs} '
-                    f'(slow_dim={enc_dim}, every_n={crossattn_every_n}).')
+                    f'(slow_dim={enc_dim}, every_n={crossattn_every_n}, '
+                    f'position tags={grounding["crossattn_pos"] or "off"}, gate_mode={grounding["crossattn_gate_mode"]}).')
+    elif grounding['crossattn_pos']:
+        raise ValueError('--vision_3d_crossattn_pos requires --vision_3d_slowfast (it tags the slow cross-attn K/V).')
+    elif grounding['crossattn_gate_mode'] != 'tanh':
+        raise ValueError('--vision_3d_crossattn_gate_mode requires --vision_3d_slowfast (it is the slow cross-attn gate).')
+    # Optional box head (built BEFORE the overlay so a box-head checkpoint restores its weights).
+    if grounding['box_head']:
+        if not slowfast_enabled:
+            raise ValueError('--vision_3d_box_head requires --vision_3d_slowfast (it attends over the slow tokens).')
+        from .box_head import BoxHead, install_box_head_capture
+        backbone.box_head = BoxHead(int(llm_hidden), enc_dim, dim=grounding['box_head']['dim'],
+                                    heads=grounding['box_head']['heads']).to(
+                                        device=next(backbone.proj.parameters()).device, dtype=target_dtype)
+        if not install_box_head_capture(model, backbone):
+            raise ValueError('--vision_3d_box_head: could not locate the LLM decoder layers + final norm.')
+        logger.info(f'vision_3d: box head ON (dim={grounding["box_head"]["dim"]}, heads={grounding["box_head"]["heads"]}).')
 
     # Reloading a trained checkpoint: overlay the trained visual_3d weights on top of the skeleton (which
     # currently holds freshly-loaded pretrained-encoder + randomly-initialised projector + cross_block weights).
     _load_trained_vision_3d_weights(backbone, getattr(args, 'model_dir', None))
+    if slowfast_enabled:
+        _maybe_reinit_cross_blocks(backbone, args, saved, grounding['crossattn_gate_mode'])
+        _post_overlay_crop_fixes(backbone)
 
     model.visual_3d = backbone
     # Register `visual_3d` as a vision tower on the model's arch keys so swift's `--vit_lr` optimizer
@@ -342,7 +724,25 @@ def attach_vision_3d_encoder(model: nn.Module, processor, args) -> Vision3DBackb
                 # HIGH-LR group = the NEW params: inflated patch-embed + projector(s) + cross-attn. The
                 # pretrained encoder BLOCKS (and the STA temporal attn nested in them) stay in the vit group.
                 # ('visual_3d.proj' also matches 'visual_3d.proj_fast'.)
-                for pfx in ('visual_3d.encoder.patch_embed', 'visual_3d.proj', 'visual_3d.cross_blocks'):
+                # Fix 1 zero_out: the cross-attn writes straight into the LLM residual stream with no gate to damp
+                # it, so it trains at --vit_lr (= the LLM rate), NOT the 10x aligner LR (smoke 93602 diverged).
+                # PS3: the selection head / injector at the aligner LR; ps3_inline_pos (zero-init, written into the
+                # LLM input embeddings like the zero_out cross-attn) stays at --vit_lr.
+                hi_lr = ['visual_3d.encoder.patch_embed', 'visual_3d.proj', 'visual_3d.ps3_sel_head',
+                         'visual_3d.ps3_injector', 'visual_3d.box_head']
+                if grounding['crossattn_gate_mode'] == 'tanh':
+                    hi_lr.insert(2, 'visual_3d.cross_blocks')
+                # 05-Nov: 'scaled' crop positions are output-normalised (bounded), so they train at the aligner
+                # LR; proj_crop is already covered by the 'visual_3d.proj' prefix. The embed-norm gains stay at
+                # --vit_lr (they set the visual scale the LLM sees; a 10x LR would let it drift back up fast).
+                if (grounding['ps3'] or {}).get('inline_pos') == 'scaled':
+                    hi_lr.append('visual_3d.ps3_inline_pos')
+                # 19-Nov re-patch: the NEW merger stage trains at the aligner LR (its stage1 = the trained merger
+                # stays with the encoder at --vit_lr; the resampled patch embed is already under patch_embed).
+                from .geometry import TwoStageMerger
+                if isinstance(getattr(tower, 'merger', None), TwoStageMerger):
+                    hi_lr.append('visual_3d.encoder.merger.stage2')
+                for pfx in hi_lr:
                     if pfx not in al:
                         al.append(pfx)
                 arch.aligner = al
@@ -375,12 +775,17 @@ def attach_vision_3d_encoder(model: nn.Module, processor, args) -> Vision3DBackb
             'fast_grid': list(fast_grid) if slowfast_enabled else None,
             'fast_pool': fast_pool if slowfast_enabled else None,
             'slow_max_tokens': slow_max_tokens if slowfast_enabled else None,
+            'slow_source': slow_source if slowfast_enabled else None,   # 26-Nov ('merged' = old behaviour)
             'crossattn_every_n': crossattn_every_n if slowfast_enabled else None,
             'crossattn_layer_idxs': sf_layer_idxs,
             'temporal_patch_size': temporal_patch_size,
+            'patch_size': patch_size_used,          # 19-Nov: encoder geometry (reload rebuilds the re-patched tower)
+            'merge_size': merge_size_used,
             'ct_volume_size': getattr(args, 'ct_volume_size', None) or saved.get('ct_volume_size'),
             'ct_windows': list(getattr(args, 'ct_windows', None) or []) or saved.get('ct_windows'),
             'ct_window_base': getattr(args, 'ct_window_base', None) or saved.get('ct_window_base'),
+            # GROUNDING_3D.md (all None/False when off -> old checkpoints and off-runs reload unchanged)
+            **grounding,
         }
     # release any non-vision parts of the source model (e.g. a full VLM's LLM tower)
     del source

@@ -1,0 +1,55 @@
+# H100 variant of radiology_dpo_21nov.yaml (21_nov: 4x L40S OOMs at 8192 and at 4096 image tokens; 216 s/step at 4096)
+# 21_nov_2026: offline DPO on the X-ray Qwen3.5-2B SFT model (stage6b ckpt-608) with on-policy rollout pairs.
+# Data: /cache/fast_data_nas71/janhavi/data/rl_training/dpo/datasets/21_nov_dpo_mixed_train.jsonl (build_dpo_pairs.py)
+#   58,196 pairs = mini report 20k + cls_json 20k + bbox 18,196; per task 1/3 easy / medium / hard by best-worst margin.
+#   chosen = best-scoring of 6 rollouts, rejected = worst (scores: dpo_scoring.py / score_dpo_rollouts_20nov.ipynb).
+#   User turn = prompt text + <image> exactly as the rollouts were generated (prompt then image, non-thinking template).
+# Launch: sbatch /cache/fast_data_nas71/janhavi/data/rl_training/dpo/train_dpo_21nov.sbatch [this yaml]
+model: /cache/fast_data_nas71/janhavi/VLM_qure/vlm/swift/vlm_ckpts/Qwen3.5-2B_stage6b_alltools/v0-20260906-173237/checkpoint-608
+# ref_model defaults to `model` for full-parameter DPO (frozen copy of the SFT model)
+torch_dtype: bfloat16
+tuner_type: full
+attn_impl: sdpa               # H100 / swift_rl (no flash_attn wheel) - same as the 8192-token GSPO runs on H100
+template: qwen3_5
+enable_thinking: false        # rollouts were generated with enable_thinking=False -> same "<think>\n\n</think>\n\n" prefix
+freeze_vit: true              # preference-tune the language model only; vision tower + aligner stay at the SFT weights
+freeze_aligner: true
+
+rlhf_type: dpo
+loss_type: sigmoid            # standard DPO
+beta: 0.1                     # KL strength to the SFT reference
+rpo_alpha: 0.1                # + 0.1 x NLL on the chosen response (keeps chosen likelihood from collapsing)
+
+dataset:
+  - /cache/fast_data_nas71/janhavi/data/rl_training/dpo/datasets/21_nov_dpo_mixed_train.jsonl
+split_dataset_ratio: 0.01     # ~580 held-out pairs -> eval rewards/accuracies + margins every eval_steps
+dataset_shuffle: true
+max_length: 13312             # image <= 8192 tok (IMAGE_MAX_TOKEN_NUM in sbatch) + prompt + longest cls_json response (~4k tok)
+truncation_strategy: delete   # drop (never truncate) the rare over-length pair
+
+num_train_epochs: 1
+per_device_train_batch_size: 1      # one pair (chosen + rejected) per GPU per micro-step
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 16     # global batch = 1 x 4 GPUs x 16 = 64 pairs -> ~900 optimizer steps
+learning_rate: 5.0e-7
+lr_scheduler_type: cosine
+warmup_ratio: 0.05
+weight_decay: 0.0
+max_grad_norm: 1.0
+deepspeed: zero2
+gradient_checkpointing: true
+gradient_checkpointing_kwargs: {"use_reentrant": false}
+use_liger_kernel: true         # swift_rl has liger-kernel
+
+output_dir: /cache/fast_data_nas72/janhavi/rl_ckpts/dpo_21nov   # nas72 (user, 21_nov)
+run_name: dpo_21nov_sft608_report_clsjson_bbox
+eval_strategy: steps
+eval_steps: 100
+save_steps: 100
+save_total_limit: 4
+logging_steps: 5
+report_to:
+  - tensorboard
+  - wandb
+dataloader_num_workers: 2
+dataset_num_proc: 8

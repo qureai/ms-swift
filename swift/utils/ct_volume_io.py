@@ -124,13 +124,18 @@ def resize_volume(vol: torch.Tensor, size: Tuple[int, int, int]) -> torch.Tensor
 
 
 def smart_resize_dims(native_dhw, patch_size: int, temporal_patch_size: int, merge_size: int,
-                      max_tokens: int) -> Tuple[int, int, int]:
+                      max_tokens: int, inplane_tokens: Optional[int] = None) -> Tuple[int, int, int]:
     """Pick a (D, H, W) target for VARIABLE-resolution CT (when `--ct_volume_size` is unset).
 
     The target (a) is divisible for the Qwen grid (D % tps == 0, H,W % (patch*merge) == 0), (b) stays as
     close to the native shape/aspect as possible, and (c) yields AT MOST `max_tokens` merged tokens, where
     merged tokens = (D/tps) * (H/(patch*merge)) * (W/(patch*merge)). So each volume keeps ~native detail up
     to the `vision_3d_max_tokens` ceiling; larger volumes are isotropically downscaled to fit.
+
+    inplane_tokens (D1, `--ct_inplane_tokens`): None/0 -> the isotropic policy above (default, unchanged).
+    N>0 -> IN-PLANE FIRST: the longer in-plane side gets at most N merged tokens (never upsampled past
+    native), and the remaining budget goes to z (`gt = max_tokens // (gh*gw)`, never more than native).
+    Adjacent thin slices are near-duplicates, so z is the cheap axis to shrink; small findings live in-plane.
     """
     import math
     D, H, W = (int(x) for x in native_dhw)
@@ -142,6 +147,18 @@ def smart_resize_dims(native_dhw, patch_size: int, temporal_patch_size: int, mer
 
     def tok(d, h, w):
         return (d // unit_t) * (h // unit_s) * (w // unit_s)
+
+    if inplane_tokens:
+        side = int(inplane_tokens) * unit_s
+        s_xy = min(1.0, side / max(H, W))
+        Ht, Wt = min(snap(H * s_xy, unit_s), side), min(snap(W * s_xy, unit_s), side)
+        while (Ht // unit_s) * (Wt // unit_s) > max_tokens and max(Ht, Wt) > unit_s:   # one slab over budget
+            if Wt >= Ht:
+                Wt -= unit_s
+            else:
+                Ht -= unit_s
+        gt_max = max(1, max_tokens // ((Ht // unit_s) * (Wt // unit_s)))
+        return (min(snap(D, unit_t), gt_max * unit_t), Ht, Wt)
 
     Dt, Ht, Wt = snap(D, unit_t), snap(H, unit_s), snap(W, unit_s)
     if tok(Dt, Ht, Wt) > max_tokens:
@@ -173,7 +190,9 @@ def load_ct_volume(path: str,
                    merge_size: Optional[int] = None,
                    max_tokens: Optional[int] = None,
                    normalize: str = 'none',
-                   out_dtype: Optional[torch.dtype] = None) -> torch.Tensor:
+                   out_dtype: Optional[torch.dtype] = None,
+                   inplane_tokens: Optional[int] = None,
+                   return_native: bool = False):
     """Full pipeline: path -> (T, C, H, W) windowed, resized volume tensor.
 
     volume_size given -> resize every volume to that fixed (D,H,W). volume_size None -> VARIABLE resolution:
@@ -182,18 +201,26 @@ def load_ct_volume(path: str,
     augment: apply Photon-style probabilistic augmentation (training only). augment_prob: its probability.
     out_dtype: cast the FINAL tensor to this dtype (e.g. bfloat16/float16) to halve host-RAM + H2D cost. All
         math (read/resize/windowing/augment) stays float32; only the stored result is cast. None -> float32.
+    inplane_tokens: variable mode only; see `smart_resize_dims` (D1). None -> isotropic (default).
+    return_native: PS3 (D3). Also return the native HU volume as int16 (D, H, W) and the per-channel
+        [mean, std] (C, 2) used for standardisation (None unless normalize == 'standardize'), so high-res
+        crops can be windowed + standardised on GPU on the SAME scale as the low-res volume. Returns
+        (vol, native_int16, stats) instead of vol.
     """
     vol = read_hu_volume(path)
+    native = vol.round().clamp(-32768, 32767).to(torch.int16) if return_native else None
     if volume_size is None:
         assert None not in (patch_size, temporal_patch_size, merge_size, max_tokens), (
             'variable-resolution CT (volume_size=None) requires patch_size, temporal_patch_size, merge_size '
             'and max_tokens (pass --ct_volume_size for fixed resolution instead).')
-        target = smart_resize_dims(tuple(vol.shape), patch_size, temporal_patch_size, merge_size, max_tokens)
+        target = smart_resize_dims(tuple(vol.shape), patch_size, temporal_patch_size, merge_size, max_tokens,
+                                   inplane_tokens=inplane_tokens)
     else:
         target = parse_volume_size(volume_size)
     vol = resize_volume(vol, target)
     windows = resolve_ct_window_list(ct_windows, ct_window_base)
     vol = build_windowed_volume(vol, windows)  # (C, D, H, W), each channel windowed to ~[0, 1]
+    stats = None
     if normalize == 'standardize':
         # Match the pretrained vision tower's expected input statistics (~zero-mean, unit-std per channel).
         # Windowing yields [0,1] channels (mean ~0.15, std ~0.27); fed raw, that small, non-zero-mean signal
@@ -203,10 +230,14 @@ def load_ct_volume(path: str,
         mu = vol.mean(dim=(1, 2, 3), keepdim=True)
         sd = vol.std(dim=(1, 2, 3), keepdim=True)
         vol = (vol - mu) / (sd + 1e-5)
+        if return_native:
+            stats = torch.stack([mu.flatten(), sd.flatten()], dim=1)  # (C, 2)
     vol = vol.permute(1, 0, 2, 3).contiguous()  # (T=D, C, H, W)
     if augment:
         from .ct_augment import VolumeAugmenter
         vol = VolumeAugmenter(prob=augment_prob)(vol)
     if out_dtype is not None and out_dtype != vol.dtype:
         vol = vol.to(out_dtype)  # cast only the stored result (values are ~[0,1] post-windowing -> safe)
+    if return_native:
+        return vol, native, stats
     return vol

@@ -133,6 +133,10 @@ class STAVisionBlock(GradientCheckpointingLayer):
         # .train()/.state_dict()/.to()).
 
     def forward(self, hidden_states, cu_seqlens, rotary_pos_emb=None, position_embeddings=None, **kwargs):
+        # grid_thw arrives as a forward kwarg (injected by install_sta's tower pre-hook) so gradient-checkpoint
+        # recomputation sees the grid of THIS call even if the tower ran again before backward (PS3 runs it
+        # twice per step: low-res, then crops). The stashed attribute is the fallback for direct block calls.
+        grid_thw = kwargs.pop('sta_grid_thw', None)
         hidden_states = hidden_states + self.attn(
             self.norm1(hidden_states),
             cu_seqlens=cu_seqlens,
@@ -140,7 +144,8 @@ class STAVisionBlock(GradientCheckpointingLayer):
             position_embeddings=position_embeddings,
             **kwargs,
         )
-        grid_thw = getattr(self, '_sta_grid_thw', None)
+        if grid_thw is None:
+            grid_thw = getattr(self, '_sta_grid_thw', None)
         hidden_states = hidden_states + self.temp_attn(self.norm3(hidden_states), grid_thw)
         hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
         return hidden_states
@@ -175,6 +180,8 @@ def install_sta(tower: nn.Module,
         sta_block.gradient_checkpointing = getattr(orig, 'gradient_checkpointing', False)
         tower.blocks[i] = sta_block
 
+    all_sta = all(isinstance(blk, STAVisionBlock) for blk in tower.blocks)
+
     def _stash_grid_thw(module, args, kwargs):
         grid_thw = kwargs.get('grid_thw')
         if grid_thw is None and len(args) >= 2:
@@ -182,6 +189,12 @@ def install_sta(tower: nn.Module,
         for blk in module.blocks:
             if isinstance(blk, STAVisionBlock):
                 blk._sta_grid_thw = grid_thw  # plain tensor attr; read in STAVisionBlock.forward
+        if all_sta:
+            # Also pass it as a kwarg the tower forwards to every block (checkpoint-recompute safe). Only when
+            # EVERY block is an STA block: an upstream block would forward the unknown kwarg into attention.
+            kwargs = dict(kwargs, sta_grid_thw=grid_thw)
+            return args, kwargs
+        return None
 
     tower.register_forward_pre_hook(_stash_grid_thw, with_kwargs=True)
     tower._sta_enabled = True

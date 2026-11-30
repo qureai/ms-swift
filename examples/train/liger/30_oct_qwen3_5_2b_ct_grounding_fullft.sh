@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=qwen35_2b_grounding
+#SBATCH --partition=h100
+#SBATCH --qos=train                # 14d cap -> resubmit once with --resume_from_checkpoint for the rest
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --gres=gpu:8
+#SBATCH --cpus-per-task=48
+#SBATCH --mem=950G
+#SBATCH --time=14-00:00:00
+#SBATCH --output=/cache/fast_data_nas71/janhavi/VLM_qure/vlm/swift/examples/train/liger/logs/%x-%j.out
+#SBATCH --error=/cache/fast_data_nas71/janhavi/VLM_qure/vlm/swift/examples/train/liger/logs/%x-%j.err
+#
+# 30-Oct GROUNDING run (GROUNDING_3D.md: B1 + B2 + D1 + D2 + D3). Warm-started from the 6_oct final checkpoint
+# and trained ONLY on the 6_oct run's grounding (box-answer) datasets, same counts. No tool-calling data. Every toggle in the GROUNDING TOGGLES block falls back to the old behaviour when false/empty.
+#
+# WARM-START, NOT a resume: B1 changes the LLM positions of the fast tokens, D1 changes the encoder's input
+# scale and D3 adds new modules -> fresh optimizer/scheduler, weights from WARM. Never flip these on a
+# --resume_from_checkpoint of a run that trained without them.
+#
+# Smoke-tested first with smoke_30oct_grounding.sbatch (4x L40S, all toggles on). PS3 ships the native int16
+# volume through the dataloader (~+35% host RAM / /dev/shm per sample) -- watch MaxRSS against --mem.
+
+# ======================== GROUNDING TOGGLES (true/false; empty = off) ========================
+FAST_ROPE_3D=true             # B1: 3D M-RoPE (z,y,x) positions for the fast <video> tokens instead of a 1D ramp
+CT_INPLANE_TOKENS=16          # D1: in-plane-first resize; 16 -> 512 px in-plane, ~46 slabs at 12k tokens. '' = isotropic (old)
+FAST_GRID_OVERRIDE=           # D2: e.g. 8,11,11 (ablation). Wins over WARM's saved 16,8,8. '' = keep saved grid (16,8,8)
+CROSSATTN_POS=true            # B2: (z,y,x) position tags on the slow cross-attn keys/values (zero-init, incl. PS3 crops)
+CROSSATTN_POS_N_FREQ=8        #     Fourier bands per axis for those tags
+PS3=true                      # D3: PS3 selective high-res crops appended to the slow cross-attn K/V
+PS3_K=8                       #     crops per volume (fixed; every rank always encodes K)
+PS3_CROP=16,96,96             #     native slices,px,px per crop
+PS3_ZOOM=2.0                  #     in-plane upsampling of each crop (crop px * zoom must be a multiple of 32)
+PS3_INJECT_LAYERS=            #     phase 2: e.g. 5,11,17,23 (low-res KV injection, zero-gated). '' = phase 1
+PS3_SEL_LAMBDA=1.0            #     selection-head focal-loss weight
+PS3_EXCLUDE_CHANNELS=anat_loc,omnict_bbox,seg_anat_abn,omnict_qa  # anatomy/lobe/organ boxes do NOT supervise selection;
+                              #     only finding boxes do (cac, pe, nod_bbox)
+SLOW_MAX_TOKENS=12000         # low-res slow cap; PS3 crop tokens (K*288 at the defaults) are added on top automatically
+
+GROUNDING_ARGS=(--vision_3d_fast_rope_3d "$FAST_ROPE_3D" --vision_3d_ps3 "$PS3"
+                --vision_3d_crossattn_pos "$CROSSATTN_POS" --vision_3d_crossattn_pos_n_freq "$CROSSATTN_POS_N_FREQ")
+[ -n "$CT_INPLANE_TOKENS" ] && GROUNDING_ARGS+=(--ct_inplane_tokens "$CT_INPLANE_TOKENS")
+[ -n "$FAST_GRID_OVERRIDE" ] && GROUNDING_ARGS+=(--vision_3d_fast_grid_override "$FAST_GRID_OVERRIDE")
+if [ "$PS3" = true ]; then
+    GROUNDING_ARGS+=(--vision_3d_ps3_k "$PS3_K" --vision_3d_ps3_crop "$PS3_CROP" --vision_3d_ps3_zoom "$PS3_ZOOM"
+                     --vision_3d_ps3_sel_lambda "$PS3_SEL_LAMBDA" --vision_3d_ps3_exclude_channels "$PS3_EXCLUDE_CHANNELS")
+    [ -n "$PS3_INJECT_LAYERS" ] && GROUNDING_ARGS+=(--vision_3d_ps3_inject_layers "$PS3_INJECT_LAYERS")
+fi
+# ==============================================================================================
+
+set -euo pipefail
+set +u
+source /cache/fast_data_nas71/janhavi/miniconda3/etc/profile.d/conda.sh
+conda activate swift_july
+set -u
+cd /cache/fast_data_nas71/janhavi/VLM_qure/vlm/swift
+
+MODEL=Qwen/Qwen3.5-2B                         # base skeleton for --vision_3d_model (the 3D ViT source)
+# Warm-start weights: FINAL checkpoint of the completed 6_oct 2B slow-fast run (job 49104, step 18104/18104).
+# Weights only. NO tool tokens / tool-calling data in this run: vocab stays exactly as in 6_oct.
+WARM=/mnt/scratch/janhavi/vlm_ckpts/6_oct_qwen3_5_2b_ct_slowfast_cacreorder/v8-20261013-195044/checkpoint-18104
+
+export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
+export TRITON_CACHE_DIR=/tmp/triton_${SLURM_JOB_ID:-$$}   # node-local; ~/.triton hit home quota (job 52465)
+mkdir -p "$TRITON_CACHE_DIR"
+# Tokenized-dataset caches OFF the home dir (~/.cache/modelscope/hub/datasets hit home quota -> job 52465 died in tokenization)
+export MODELSCOPE_CACHE=/mnt/scratch/janhavi/.cache/modelscope
+export HF_DATASETS_CACHE=/mnt/scratch/janhavi/.cache/hf_datasets
+mkdir -p "$MODELSCOPE_CACHE" "$HF_DATASETS_CACHE"
+export CT_DATASET_CHANNELS=1                 # tag each dataset with a `channel` (per-channel loss)
+export NPROC_PER_NODE=8
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export USE_HF=1
+export MAX_PIXELS=$((3500 * 3500))
+export VLLM_FORCE_FA2=1                       # H100 FA3 PTX crash guard
+export TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=7200      # tolerate slow first-time tokenization
+export TORCH_NCCL_ENABLE_MONITORING=1
+
+CT_WINDOWS="lung,mediastinum,abdomen,liver,bone,brain,subdural,stroke,temporal_bone,soft_tissue"
+DS_CONFIG=/cache/fast_data_nas71/janhavi/VLM_qure/vlm/swift/examples/train/liger/ds_zero2_overlap.json
+
+OUTPUT_DIR=/mnt/scratch/janhavi/vlm_ckpts/30_oct_qwen3_5_2b_ct_grounding
+mkdir -p "$OUTPUT_DIR"
+
+# Data: the grounding (box-answer) datasets of the 6_oct run, each used IN FULL (no #N subsampling).
+# Selected from the 6_oct mix as the datasets whose answers contain bbox_3d boxes; dropped from 6_oct: cls_json,
+# cls tokens, mini/cls reports, KG, report comparison, nodule_fpr and segmed_nodule_qa (no boxes in answers).
+# No tool-calling data, no tool wrappers.
+DATA=/cache/fast_data_nas71/janhavi/data/ct_final_data/train
+DATASET_PATHS=(
+    "$DATA/cac_json_reordered_train_06oct2026.json"                                        # full  (cac; per-vessel boxes)
+    "$DATA/pe_multiturn_train_29sep2026.json"                                              # full  (pe)
+    "$DATA/segmed_nodule_bbox_train_04sep2026_clean.json"                           # full  272707 (nod_bbox)
+    "$DATA/segmed_anatomy_grounded_abnormality_train_08sep2026.json"                 # full  63511  (seg_anat_abn)
+    "$DATA/omnict_label_bbox_multiturn_train_29sep2026.json"                        # full  187507 (omnict_bbox)
+    "$DATA/omnict_region_findings_qa_train_29sep2026.json"                          # full  187507 (omnict_qa)
+    "$DATA/omnict_anatomy_localization_train_29sep2026_clean.json"                  # full  187476 (anat_loc)
+)
+swift sft \
+    --model "$WARM" \
+    --run_name '30_oct_qwen3_5_2b_ct_grounding' \
+    --vision_3d_model "$MODEL" \
+    --vision_3d_trust_remote_code false \
+    --vision_3d_max_tokens 12000 \
+    --vision_3d_resampler none \
+    --vision_3d_patch_init tile \
+    --vision_3d_sta true \
+    --vision_3d_sta_window 5 \
+    --vision_3d_slowfast true \
+    --vision_3d_fast_grid 16,8,8 \
+    --vision_3d_fast_pool avgmax \
+    --vision_3d_crossattn_every_n 2 \
+    --vision_3d_slow_max_tokens "$SLOW_MAX_TOKENS" \
+    "${GROUNDING_ARGS[@]}" \
+    --vision_3d_rankreg_lambda 1.0 \
+    --vision_3d_rankreg_var_w 1.0 \
+    --vision_3d_rankreg_cov_w 1.0 \
+    --vision_3d_rankreg_gamma 1.0 \
+    --vision_3d_rankreg_max_tokens 2048 \
+    --vision_3d_rankreg_fast_lambda 1.0 \
+    --vision_3d_proj_ortho_lambda 1.0 \
+    --vision_3d_proj_fast_wd 1e-5 \
+    --vision_3d_proj_fast_init orthogonal \
+    --vision_3d_proj_zero_init true \
+    --vision_3d_split_lr_groups true \
+    --vision_3d_vit_freeze_steps 0 \
+    --log_collapse_metrics true \
+    --log_train_acc true \
+    --template qwen2_5_vl_ct \
+    --ct_windows "$CT_WINDOWS" \
+    --ct_window_base full_range \
+    --ct_augment false \
+    --ct_load_dtype bfloat16 \
+    --ct_normalize standardize \
+    --tuner_type full \
+    --dataset "${DATASET_PATHS[@]}" \
+    --dataset_shuffle true \
+    --load_from_cache_file true \
+    --split_dataset_ratio 0.0005 \
+    --torch_dtype bfloat16 \
+    --fp16 false --bf16 true \
+    --per_device_train_batch_size 4 \
+    --per_device_eval_batch_size 2 \
+    --gradient_accumulation_steps 4 \
+    --gradient_checkpointing true \
+    --gradient_checkpointing_kwargs '{"use_reentrant": false}' \
+    --learning_rate 2e-5 \
+    --vit_lr 2e-5 \
+    --aligner_lr 2e-4 \
+    --freeze_llm false \
+    --freeze_vit true \
+    --freeze_aligner true \
+    --trainable_parameters visual_3d \
+    --num_train_epochs 1 \
+    --max_length 18000 \
+    --warmup_ratio 0.05 \
+    --eval_steps 300 \
+    --save_steps 100 \
+    --logging_steps 5 \
+    --save_total_limit 6 \
+    --save_only_model false \
+    --dataloader_num_workers 4 \
+    --dataloader_persistent_workers true \
+    --dataloader_prefetch_factor 2 \
+    --dataloader_pin_memory false \
+    --dataset_num_proc 16 \
+    --system 'You are a helpful medical assistant.' \
+    --deepspeed "$DS_CONFIG" \
+    --attn_impl flash_attention_2 \
+    --use_hf true \
+    --use_liger_kernel true \
+    --report_to wandb \
+    --group_by_length false \
+    --padding_free false \
+    --packing false \
+    --ddp_find_unused_parameters true \
+    --output_dir "$OUTPUT_DIR"

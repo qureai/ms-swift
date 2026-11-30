@@ -23,7 +23,13 @@ _CHANNEL_RULES = [
     ('cac_multiturn', 'cac'),                                # coronary artery calcium (28_aug)
     ('cac_json', 'cac'),                                     # coronary artery calcium (30_sep json)
     ('nodule_fpr', 'fpr'),                                   # nodule false-positive reduction
-    ('segmed_nodule_bbox', 'nod_bbox'),                      # nodule bounding boxes
+    ('segmed_nodule_bbox_single_target', 'nod_single'),      # 06_nov: one nodule (largest/smallest/lobe...) per answer
+    ('segmed_nodule_bbox', 'nod_bbox'),                      # nodule bounding boxes (incl. 06_nov count_shuffled)
+    ('segmed_char_localize', 'seg_char'),                    # 05_nov: nodule boxes + texture/calcified/margins
+    ('qct_lnms_nodule_localize', 'qct_nod'),                 # 05_nov: nodule boxes + lobe + characteristics
+    ('qct_lnms_nodule_single_target', 'qct_single'),         # 06_nov: one QCT nodule per answer
+    ('qct_lnms_nodule', 'qct_nod'),                          # 06_nov: count_shuffled QCT nodule lists
+    ('voxtell_abnormality_bbox', 'voxtell_abn'),             # 05_nov: abnormality boxes (SegMed label set)
     ('segmed_nodule_qa', 'nod_qa'),                          # nodule Q&A
     ('omnict_anatomy_grounded_abnormality', 'anat_abn'),     # anatomy-conditioned abnormality (omnict)
     ('segmed_anatomy_grounded_abnormality', 'seg_anat_abn'), # anatomy-conditioned abnormality (segmed)
@@ -32,6 +38,9 @@ _CHANNEL_RULES = [
     ('omnict_region_findings', 'omnict_qa'),                 # omnict region-findings Q&A
     ('omnict_abnormality', 'abn'),                           # abnormality grounding (omnict)
     ('report_comparison', 'rep_cmp'),                        # prior-vs-current report comparison
+    ('ct_localization_nodule', 'loc_nodule'),                # report-less nodule bbox via <NODULE_BBOX_TOOL> (12_oct)
+    ('ct_localization_abnormality', 'loc_abn'),              # report-less abnormality bbox via <ABNORMALITY_BBOX_TOOL>
+    ('ct_localization_cac', 'loc_cac'),                      # report-less CAC per-vessel bbox via <CAC_BBOX_TOOL>
     ('tool_calling', 'tool'),                                # implicit tool-calling report (12_oct)
 ]
 

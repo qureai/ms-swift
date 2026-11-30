@@ -315,6 +315,139 @@ minus Brier (no true/false tokens) and minus A_attr on axes it doesn't emit; **a
 their existing verifiable+embedding rewards (`β(n)` on their embedding parts is a follow-up). Comparison
 and bbox are excluded from experiment 1.
 
+### 3.8 How the reward is normalized (end to end, 13_oct settings)
+
+The scalar a rollout receives is built in three stages; λ_recall / λ_precision only enter the first.
+
+**1. Report reward = renormalized weighted mean** (`RadiologyReportReward.__call__`):
+
+```
+R = Σ_k w_k · r_k  /  Σ_k w_k        over ACTIVE terms (r_k not None and w_k > 0), every r_k ∈ [0,1]
+```
+
+| term | weight in 13_oct | notes |
+|---|---|---|
+| cls | `W_CLS` = 0.1 | sens/Tversky presence score |
+| token | 0.10 | prominence-weighted token F1 |
+| embedding | 0.30 · safety · β(n), β(n) = n/(n+4) | group-relative when `EMB_GROUPREL=1` |
+| consistency / format / length | 0.10 / 0.03 / 0.02 | |
+| bbox | 0.15 | only when the row has GT boxes, otherwise inactive |
+| **recall `R_w`** | **λ_R** (dual variable, seed 2.0, range [0, 6]) | prominence-weighted recall |
+| **precision `P`** | **λ_P** (dual variable, seed 0.2, range [0, 6]) | |
+| Brier / A_attr | 0 (`W_CAL=0`, `W_ATTR=0`) | inactive |
+
+λ_R and λ_P are ordinary weights in this mean, so `R` stays in [0, 1] whatever their values; changing λ
+changes each term's **share**, not the scale. With the other weights plus λ_P summing to ~0.68 (typical
+row: safety 0.875, n = 4 → β = 0.5): λ_R = 2 → recall is ~75% of `R`; λ_R = 6 → ~90%; λ_R → 0 (target met)
+→ recall drops out and the other terms take over. An unparseable completion gets the floor (0).
+
+**Dual update** (end of every report-reward call): `λ ← clip(λ + η·(target − batch_mean), 0, 6)`, η = 0.15,
+targets recall 0.90 / precision 0.50. The recall mean uses only studies with an in-vocab GT finding (W_gt>0).
+
+**2. Router** (`RadiologyRouter`): single-task rows use `R` directly. Compound rows (`a,b`) are segmented and
+each part scored separately, then combined by **geometric mean** (`COMPOUND_AGG=geomean`). Then the
+14_oct multipliers apply: cls_tokens part with no `<TAG>` × `CLS_NOTAG_MULT` (0.2), and the ASP length
+hinge × `1 − 0.15·min(1, max(0, L_asp−1500)/2500)` on rows containing cls_tokens.
+
+**3. Trainer** (`scale_rewards: group`): advantage = (r − mean of its 12-rollout group) / std of the group.
+The absolute level of the reward, including any shift caused by λ, cancels inside a group; only the
+**ranking and spread within the group** drive the update. Groups with zero spread give no gradient
+(`dynamic_sample` resamples them up to 3×).
+
+**Fixed 14 Oct: λ held constant within a batch.** Before the fix, λ was updated at the end of *every* call of
+the report reward. Single-task rows are scored in one batched call, but compound rows are scored **one
+rollout per call**, so λ moved *between rollouts of the same GRPO group*: 12 identical `cls_json,ontology`
+rollouts scored in one router call got rewards falling 0.253 → 0.205 as λ_R rose 2.0 → 3.44. After group
+standardization, a rollout's position in its group became part of its advantage, which added noise to the two
+compound tasks (~31% of the data). This affected every run up to and including 13_oct job 50399.
+
+Now `RadiologyRouter.__call__` sets `_defer_dual` on the report reward for the whole batch: every call buffers
+its recall/precision samples instead of stepping λ, and `flush_dual()` applies **one** step from all rows when
+the batch is done (also on error). Tests: identical rollouts now score identically (spread 0.0000) with one λ
+step per call (2.00 → 2.06); for batches without compound rows, rewards and the λ trajectory are bit-identical
+to before over 15 consecutive calls. λ is still per GPU process (4 independent pairs, not all-reduced).
+
+**14 Oct reward additions** (router-level, off by default, enabled in `rl_exp1_13oct.sbatch`):
+
+| env var | value | effect |
+|---|---|---|
+| `RADREWARD_CLS_NOTAG_MULT` | 0.2 | a `cls_tokens` answer (or the cls_tokens part of a compound rollout) with no `<TAG>` tokens — empty, ASP-only, or an ontology report instead — has its score × 0.2. Empty answers used to score ~0.94 on normal studies. |
+| `RADREWARD_ASP_PEN_MAX` / `_FREE_TOK` / `_RAMP_TOK` / `_PEN_TASKS` | 0.15 / 1500 / 2500 / `cls_tokens` | ASP length hinge: reward × `1 − 0.15·min(1, max(0, L_asp−1500)/2500)` on rows containing cls_tokens. Free up to 1.5k ASP tokens, −3% at 2k, −9% at 3k, −15% at ≥ 4k; never forbids ASP. |
+
+Also fixed: the `|<ASP>|` special token was parsed as a predicted finding `asp` by `parse_cls_tokens`; ASP markers
+are now stripped before tags are read. New wandb fields: `reward/format/{cls_tokens_notag, asp_present,
+asp_tokens, asp_pen_mult}`.
+
+### 3.9 Reward curriculum with normalized components (27 Oct, opt-in)
+
+**Why.** With the legacy reward the logged total can't be compared over time: λ_R/λ_P move every batch,
+the sub-rewards have different units, and the batch's task mix moves the mean. The curriculum mode replaces
+the moving mix with **fixed, normalized objectives**, one focus per training stage.
+
+**Switch.** Set `RADREWARD_CURRICULUM=<curriculum yaml>` (in the sbatch). Unset → the legacy reward, including
+constraint-based RL / dual ascent, is used exactly as before (verified bit-identical on 240 real rollouts).
+Everything below is configured in that one file; nothing is hardcoded per stage.
+
+| file | role |
+|---|---|
+| `examples/train/grpo/curriculum/radiology_curriculum_v1.yaml` | stages, components, validity, invalid-prompt handling, SFT loss, data recipe |
+| `examples/train/grpo/plugin/radiology_reward.py` (`CurriculumConfig`, `RadiologyRouter._score_curriculum`) | computes the stage reward |
+| `swift/rlhf_trainers/grpo_trainer.py` (`_prepare_curriculum_sft`, `_curriculum_collect_sft`, `_curriculum_sft_loss`) | SFT loss on invalid prompts |
+| `/cache/fast_data_nas71/janhavi/data/rl_training/build_curriculum_stages.py` | builds the stage-ordered parquet from the file's `data` section |
+| `examples/train/grpo/radiology_gspo_curriculum_v1.yaml` + `rl_training/rl_curriculum_v1.sbatch` | training config + launch script for the v1 curriculum |
+
+**Components** (each in [0, 1], fixed meaning):
+
+| component | definition | applies to (default `component_tasks`) |
+|---|---|---|
+| `embedding` | report vs GT report: mean over findings/impression/reasoning of (cos+1)/2 (absolute, not group-relative); ASP prompts: the ASP reward's `sections` term | `ontology`, `asp` (also the ontology part of compound tasks) |
+| `presence_logprob` | class-balanced **soft** score from the rollout's own presence tokens: ½·(mean_{GT-true} P(true) + mean_{GT-false} (1−P(true))). P(true) = exp(lp) if `true` was sampled, else 1−exp(lp). 0.5 = chance, so "say nothing" scores 0.5, not ~1 | `cls_json` |
+| `balanced_acc` | hard ½·(sensitivity + specificity) over the finding vocabulary | `cls_json`, `cls_tokens`, `ontology` |
+| `bbox`, `kgraph` | the existing task rewards | `bbox`, `kgraph` |
+| `token_acc` | token overlap of the rollout with the reference answer (`f1` / `prefix` / `lcs`) | any |
+| `legacy` | the legacy constraint-capable reward | any |
+
+Presence details (all in the `presence` section): GT-true tags the model did not write score
+`missing_positive` (0), or `family_credit` × the best same-family written tag; GT-false tags it did not write
+score `missing_negative` (1, a confident "false"). Negatives are the whole vocabulary (`universe: vocab`) or
+only written tags (`universe: written`). Note: with `vocab`, a few false positives are diluted over ~100
+negatives (3 FPs ≈ −1.5%); use `written` for a harsher precision signal. If token log-probs are missing or
+cannot be aligned with the slots, the written values are used as hard 0/1 (`require_logprobs: true` scores
+those rollouts 0 instead). Presence slots are read from nested, flat and `{"presence": {...}}` layouts.
+
+**Stages.** Each stage has `until` (fraction of max_steps, or a global step with `schedule: step`),
+`components` (fixed weights, renormalized over the components that apply to the row), `valid_if`, and
+`invalid` (`reward: token_acc|zero`, `sft_loss_weight`). A prompt is **valid** if any `valid_if` component
+applies to its task and ground truth. That is decided per prompt, so all 12 rollouts of a group are always
+treated the same. Valid prompts get the stage reward (× the env-configured no-tag / ASP-length multipliers if
+`apply_penalties: true`). Invalid prompts get the token-overlap reward, and the trainer adds
+`sft_loss_weight × cross-entropy` on their reference answer (one example per prompt, truncated to
+`sft_loss.max_solution_tokens`, `max_examples_per_step` per micro-step, on both the Liger and plain loss paths;
+logged as `curriculum/sft_loss`). The trainer hook is off unless some stage sets `sft_loss_weight > 0`.
+
+**v1 schedule** (17,200 prompts, 4,300 steps; ~85% valid prompts per stage, the rest for token_acc + SFT):
+
+| stage | steps | objective | data (prompts) |
+|---|---|---|---|
+| 1 `embedding` | 0–1,074 | embedding | ontology 1,500 · asp 1,500 · cls_json,ontology 600 · bbox 350 · cls_json 350 |
+| 2 `presence_logprob` | 1,075–2,149 | presence_logprob | cls_json 2,600 · cls_json,ontology 1,100 · ontology 300 · bbox 300 |
+| 3 `sens_spec` | 2,150–3,224 | balanced_acc | cls_json 1,200 · cls_tokens 600 · ontology 600 · cls_json,ontology 1,300 · bbox 300 · kgraph 300 |
+| 4 `bbox` | 3,225–4,299 | bbox | bbox 3,500 · kgraph 450 · cls_json 350 |
+
+Build the data: `python build_curriculum_stages.py <curriculum yaml>` (dry run: checks availability and that each
+stage's share of rows matches its `until`), then `--write` → `/cache/fast_data_nas71/janhavi/data/rl_training/curriculum_v1/curriculum_v1.parquet`
+(+ `.stages.json`). The training yaml uses `dataset_shuffle: false` so stages are consumed in order, and must keep
+`log_rollout_offpolicy_metrics: true` (it attaches the token ids + log-probs that `presence_logprob` reads).
+
+**Logged** (wandb, rank 0): `reward/curriculum/stage_index`, `valid_frac`, `component/<name>`, `task_reward/<task>`,
+`valid_reward`, `invalid_reward`, `presence_real_logprob_frac`, and `delta_vs_baseline/<task>` when
+`baseline_file` (json `{task: SFT mean reward}`) is set. `RADREWARD_DEBUG=1` also prints these per batch to the log.
+
+Also found while building this: in the legacy path, compound rows are scored one rollout per call, so
+`EMB_GROUPREL` never applies to them (a group of one keeps its absolute score) while single-task rows get the
+group-relative z-score: the two task types use differently scaled embedding terms. The curriculum path scores
+all report segments in one batch and uses absolute embedding scores for every task.
+
 ---
 
 ## 4. Data creation
@@ -520,6 +653,95 @@ kernel used on L40S). See memory `h100-fa3-ptx-force-fa2`.
 cls,token,embedding,…}`, `reward/asp/{sections,progression,finding,absent,structure}`,
 `reward/bbox/{loc,align,degen}`, `reward/kgraph/{triple,holistic,finding,structure}`. Smoke first with
 `radiology_gspo_exp1_smoke.yaml` + `rl_exp1_smoke.sbatch` (2×H100, `max_steps=4`).
+
+### 4.7 Current RL dataset (used by the 7_oct and 13_oct runs)
+
+**Final file:** `/cache/fast_data_nas71/janhavi/data/rl_training/exp1/exp1_mixed_ds.parquet`
+— 17,232 prompts, 13 columns (`messages, images, task, solution, reference, image_id, source, n_findings,
+prominence_max, difficulty, difficulty_bucket, safety_score, n_present_tags`). Referenced as the only
+`dataset` in `radiology_gspo_exp1_7oct.yaml` and `radiology_gspo_exp1_13oct.yaml`, consumed with
+`dataset_shuffle: true`. At 4 prompts per optimizer step one epoch is **4,308 steps**
+(13_oct: 4 prompts × 12 generations = 48 completions per step).
+
+**Build pipeline** (all under `/cache/fast_data_nas71/janhavi/data/rl_training/`, seed 0 throughout):
+
+```
+training/{cls_json,cls_tokens,ontology,asp,bbox,kgraph,compound}.parquet   per-task source parquets (§4.1)
+safety/image_safety.parquet                                                GT-completeness per image (§4.3)
+  │
+  ├─ build_exp1_data.py (23 Sep) ──► exp1/exp1_{easy,medium,hard}.parquet
+  │     cls_json,ontology · cls_tokens,ontology · asp,ontology · bbox: 1,500 per tier each
+  │     kgraph: all safe rows (155 / 359 / 518)
+  ├─ build_standalone_cls.py (1 Oct) ──► exp1/cls_{tokens,json}_standalone.parquet (1,500 per tier each)
+  ├─ build_exp1_downsampled.py (1 Oct) ──► exp1/exp1_{easy,medium,hard}_ds.parquet
+  │     1. split asp,ontology → `ontology` (kept) + `asp` (→ asp_standalone.parquet, NOT used)
+  │     2. merge the standalone cls tier into its difficulty stage
+  │     3. keep FRAC = 0.60 of each task per tier (1,500 → 900); kgraph kept whole; shuffle within tier
+  └─ 3 Oct (inline, anti-collapse "mixed curriculum") ──► exp1/exp1_mixed_ds.parquet
+        concat(easy_ds, medium_ds, hard_ds) shuffled; verified identical rows to the three _ds files
+```
+
+The easy→medium→hard staged order was dropped on 3 Oct: the 2_oct run hit the easy tier first (37% normal,
+1.67 findings), learned to predict all-normal, and collapsed before reaching the hard tier. Mixing all
+difficulties keeps under-calling from ever being optimal.
+
+**Selection rules** (build scripts): images with `safety_score ≥ 0.8` (bbox exempt, defaults to 1.0);
+normals ≈ 12% of the abnormal rows (`NORMAL_FRAC = 0.12`; actual 9–11% per task); `N_PER_TIER = 1500`
+before the 0.60 downsample.
+
+**Sub-datasets in `exp1_mixed_ds.parquet`:**
+
+| task | rows (easy / med / hard) | prompt | GT / reference | origin | images (source) | normal | safety mean |
+|---|---|---|---|---|---|---|---|
+| `cls_json,ontology` | 2,700 (900 / 900 / 900) | "Classify … in JSON format … Then, Generate a detailed ontology report …" | `{cls_json: {finding_set, absent_set, prominence, attributes}, ontology: {…section texts}}` | `training/cls_json.parquet` + `ontology.parquet` reference, prompt from `compound.parquet` | mimic 980 / segmed 1,028 / chexpert 692 | 11.0% | 0.877 |
+| `cls_tokens,ontology` | 2,700 (900 / 900 / 900) | "Classify the abnormalities from the given chest xray. Then, Generate …" | `{cls_tokens: {…}, ontology: {…}}` | same images as above, cls_tokens prompt | mimic 1,015 / segmed 1,005 / chexpert 680 | 11.1% | 0.877 |
+| `ontology` | 2,700 (900 / 900 / 900) | "Generate a detailed ontology report … Prominence Score." | `{finding_set, prominence, findings/summary/reasoning/impression/recommendations_text}` | split from `asp,ontology` (`training/asp.parquet` images × ontology reference) | mimic 1,056 / segmed 948 / chexpert 696 | 9.0% | 0.876 |
+| `cls_json` | 2,700 (900 / 900 / 900) | "Classify … in JSON format with presence, size, location and very short characterization." | `{finding_set, absent_set, prominence, attributes}`; solution = full roll-call JSON | `cls_json_standalone.parquet` ← `training/cls_json.parquet` | mimic 1,025 / segmed 987 / chexpert 688 | 11.3% | 0.875 |
+| `cls_tokens` | 2,700 (900 / 900 / 900) | "Classify the abnormalities from the given chest xray." | `{finding_set, prominence}`; solution `<TAG> <TAG> …` | `cls_tokens_standalone.parquet` ← `training/cls_tokens.parquet` | mimic 1,025 / segmed 987 / chexpert 688 | 9.8% | 0.875 |
+| `bbox` | 2,700 (900 / 900 / 900) | "Generate the bbox of diseases and medical devices present in the image." | `{boxes, coord_space}` (0–1000) | `training/bbox.parquet` | internal_cxr 2,700 | 0% | 1.0 (default) |
+| `kgraph` | 1,032 (155 / 359 / 518) | "Generate a hierarchical positive findings graph and positive findings triples …" | `{triples, finding_set}` | `training/kgraph.parquet` (all safe rows, not downsampled) | kg_mixed 1,032 | 0% | 0.869 |
+| **total** | **17,232** (5,555 / 5,759 / 5,918) | | | | | | |
+
+Images resolve under `/cache/fast_data_nas72/homagni/vlm_training_images/`: `raid1/akshay` (MIMIC, 5,586),
+`raid3/segmed_data` (5,280), `raid3/opensource_datasets` (CheXpert, 3,666), `raid3/cxr_data` (internal bbox, 2,700).
+The two `cls,ontology` tasks share images, as do standalone `cls_json` and `cls_tokens`.
+
+**Files in `exp1/` that are NOT used by the current runs:** `exp1_{easy,medium,hard}.parquet` (pre-split
+tiers, still contain `asp,ontology`), `exp1_easy_ds_12norm.parquet` (`build_easy_12norm.py` variant),
+`asp_standalone.parquet` (4,500 ASP rows, reserved).
+
+**Known data/task issues (14 Oct):**
+- `cls_tokens` and `cls_tokens,ontology` (~31% of rows) produce no learning signal: the SFT model never
+  writes the `<TAG>` format for these prompts (P(answer starts with a tag) ≈ 5×10⁻⁵, and 0 under
+  `top_p 0.9`), writing an ASP essay or an ontology report instead. 7_oct never learned them either.
+  Needs an SFT top-up on the tag format (or a forced answer prefix) before RL can improve them.
+- The comment in the 7_oct/13_oct yaml saying the downsample keeps "35%/tier … ~10,482 rows" is stale;
+  the file actually holds 60%/tier = 17,232 rows.
+
+### 4.8 13_oct run (current)
+
+Config `examples/train/grpo/radiology_gspo_exp1_13oct.yaml` + sbatch `rl_training/rl_exp1_13oct.sbatch`,
+data §4.7, output `/mnt/scratch/janhavi/rl_ckpts/exp1_13oct/`. **Current job: 50779** (started 14 Oct 15:48 on
+qrnd13, 4×H100, `--time=12-00:00:00 --qos=long`; the `short` QOS caps at 5 days), run dir `v5-20261014-154844/`.
+
+Changes vs 7_oct, in the order they were added:
+
+| setting | 7_oct | 13_oct (job 50779) | why |
+|---|---|---|---|
+| vocab / subtype credit | 218-tag vocab | 105-tag clean vocab + family partial credit 0.5 | drop LLM-garbage absent-set tags; credit near-miss subtypes |
+| embedding reward | absolute, `W_EMB` 0.20 | group-relative z-score, `W_EMB` 0.30 | absolute cosine was flat within a group (no gradient) |
+| KL β | 0.02 | 0.01 | more room to move off the under-calling SFT prior |
+| image resolution | `MAX_PIXELS=1003520` → 980 tokens | `IMAGE_MAX_TOKEN_NUM=8192` (~8.4 MP; ~7% of images downscaled) | near-native resolution |
+| completion / model length | 2048 / 8192 | 5120 / 22528 | 2048 clipped 15–40% of early rollouts |
+| generations | 16, `steps_per_generation` 16, GA 8 | 12, 12, GA 6 | speed; still 4 prompts per step, 4,308 steps |
+| Liger | off | `use_liger_kernel: true` (liger-kernel 0.8.0 in `swift_rl`) | memory/speed; loss, KL and grads verified equal to the native GSPO loss |
+| thinking mode | on (swift default for `qwen3_5`) | `enable_thinking: false` | rollouts were generated after an open `<think>`, unlike eval/deployment; that triggered ASP blocks and `<tool_call>` loops |
+| stop words | none | `<tool_call>`, `<tool_response>`, `</tool_response>` | cut tool-call loops immediately |
+| reward | — | cls_tokens no-tag ×0.2, ASP length hinge, λ held fixed per batch (§3.8) | |
+
+Superseded attempts (all cancelled, no checkpoints kept): 48208 (16384 image tokens, 362 s/step), 49094
+(25 steps), 49606 (~220 steps, thinking mode), 50399 (λ drift bug). Rough speed of the current config: ~140 s/step,
+~7 days per epoch.
 
 ---
 

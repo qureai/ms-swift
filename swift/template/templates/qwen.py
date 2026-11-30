@@ -1432,7 +1432,7 @@ class Qwen2_5_VL_CT_Template(Volume3DTemplateMixin, Qwen2_5VLTemplate):
             if non_volume:
                 raise ValueError(f'{self.__class__.__name__} expects CT-volume <video> inputs (one of '
                                  f'{self.volume_extensions}); got non-volume video(s): {non_volume}.')
-            volumes = [self.load_volume(v) for v in inputs.videos]  # each (T,C,H,W); sizes may differ (variable)
+            volumes = self._load_ct_inputs(inputs, encoded)  # each (T,C,H,W); sizes may differ (variable)
             # fixed: stack + constant count; variable: list + per-volume counts (capped at max_tokens).
             pixel_values_volumes, video_grid_thw, token_lens = self._prepare_volumes(volumes)
             idx_list = findall(input_ids, self.video_token_id)
@@ -1502,7 +1502,7 @@ class Qwen3_VL_CT_Template(Volume3DTemplateMixin, Qwen3VLTemplate):
             if non_volume:
                 raise ValueError(f'{self.__class__.__name__} expects CT-volume <video> inputs (one of '
                                  f'{self.volume_extensions}); got non-volume video(s): {non_volume}.')
-            volumes = [self.load_volume(v) for v in inputs.videos]  # each (T,C,H,W); sizes may differ (variable)
+            volumes = self._load_ct_inputs(inputs, encoded)  # each (T,C,H,W); sizes may differ (variable)
             pixel_values_volumes, video_grid_thw, token_lens = self._prepare_volumes(volumes)
             idx_list = findall(input_ids, self.video_token_id)
 
